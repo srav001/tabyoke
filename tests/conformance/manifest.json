@@ -1,0 +1,823 @@
+[
+	{
+		"id": "text-first/prices-flow",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "text-first/prices-flow"
+	},
+	{
+		"id": "text-first/same-url-form-none",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "text-first/same-url-form-none"
+	},
+	{
+		"id": "text-first/builder-completion-no-jpeg",
+		"profile": "B",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "text-first/builder-completion-no-jpeg"
+	},
+	{
+		"id": "settle/pushstate-0",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "settle/pushstate-0"
+	},
+	{
+		"id": "settle/xhr-50",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "settle/xhr-50"
+	},
+	{
+		"id": "settle/spa-400",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "settle/spa-400"
+	},
+	{
+		"id": "settle/click-nav-2200",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "settle/click-nav-2200"
+	},
+	{
+		"id": "settle/longpoll",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "settle/longpoll"
+	},
+	{
+		"id": "settle/script-12-loop",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "settle/script-12-loop"
+	},
+	{
+		"id": "refs-delta/same-url-form-6-turns",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "refs-delta/same-url-form-6-turns"
+	},
+	{
+		"id": "refs-delta/pushstate-6-turns",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "refs-delta/pushstate-6-turns"
+	},
+	{
+		"id": "shadow-ax/native/shadow",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/native/shadow"
+	},
+	{
+		"id": "shadow-ax/native/shadow-rich",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/native/shadow-rich"
+	},
+	{
+		"id": "shadow-ax/native/iframe",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/native/iframe"
+	},
+	{
+		"id": "shadow-ax/native/iframe-rich",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/native/iframe-rich"
+	},
+	{
+		"id": "shadow-ax/native/closed-shadow",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/native/closed-shadow"
+	},
+	{
+		"id": "shadow-ax/native/canvas-ax",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/native/canvas-ax"
+	},
+	{
+		"id": "shadow-ax/native/svg",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/native/svg"
+	},
+	{
+		"id": "shadow-ax/native/plain",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/native/plain"
+	},
+	{
+		"id": "shadow-ax/native/json",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/native/json"
+	},
+	{
+		"id": "shadow-ax/page/shadow",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/page/shadow"
+	},
+	{
+		"id": "shadow-ax/page/shadow-rich",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/page/shadow-rich"
+	},
+	{
+		"id": "shadow-ax/page/iframe",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/page/iframe"
+	},
+	{
+		"id": "shadow-ax/page/iframe-rich",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/page/iframe-rich"
+	},
+	{
+		"id": "shadow-ax/page/closed-shadow",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Negative",
+			"fields": {
+				"hasText": false,
+				"buttonRefFound": false,
+				"clicked": false,
+				"noCrash": true
+			}
+		},
+		"fixture": "shadow-ax/page/closed-shadow"
+	},
+	{
+		"id": "shadow-ax/page/canvas-ax",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "shadow-ax/page/canvas-ax"
+	},
+	{
+		"id": "shadow-ax/page/svg",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Negative",
+			"fields": {
+				"hasText": false,
+				"readOutput": "The turn ended, so this step did not run.",
+				"recovery": "Verified"
+			}
+		},
+		"fixture": "shadow-ax/page/svg"
+	},
+	{
+		"id": "shadow-ax/page/plain",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Negative",
+			"fields": {
+				"hasText": false,
+				"readOutput": "The turn ended, so this step did not run.",
+				"recovery": "Verified"
+			}
+		},
+		"fixture": "shadow-ax/page/plain"
+	},
+	{
+		"id": "shadow-ax/page/json",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Negative",
+			"fields": {
+				"hasText": false,
+				"readOutput": "The turn ended, so this step did not run.",
+				"recovery": "Verified"
+			}
+		},
+		"fixture": "shadow-ax/page/json"
+	},
+	{
+		"id": "regressions/nav",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/nav"
+	},
+	{
+		"id": "regressions/back",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/back"
+	},
+	{
+		"id": "regressions/forward",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/forward"
+	},
+	{
+		"id": "regressions/reload",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/reload"
+	},
+	{
+		"id": "regressions/spa",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/spa"
+	},
+	{
+		"id": "regressions/slow",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/slow"
+	},
+	{
+		"id": "regressions/lazy",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/lazy"
+	},
+	{
+		"id": "regressions/scroll",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/scroll"
+	},
+	{
+		"id": "regressions/click",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/click"
+	},
+	{
+		"id": "regressions/double",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/double"
+	},
+	{
+		"id": "regressions/right",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/right"
+	},
+	{
+		"id": "regressions/hover",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/hover"
+	},
+	{
+		"id": "regressions/drag",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/drag"
+	},
+	{
+		"id": "regressions/shortcut",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/shortcut"
+	},
+	{
+		"id": "regressions/whole-form",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/whole-form"
+	},
+	{
+		"id": "regressions/validation",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/validation"
+	},
+	{
+		"id": "regressions/wizard",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/wizard"
+	},
+	{
+		"id": "regressions/alert",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/alert"
+	},
+	{
+		"id": "regressions/confirm",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/confirm"
+	},
+	{
+		"id": "regressions/prompt",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/prompt"
+	},
+	{
+		"id": "regressions/tab",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/tab"
+	},
+	{
+		"id": "regressions/download",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/download"
+	},
+	{
+		"id": "regressions/upload",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/upload"
+	},
+	{
+		"id": "regressions/diagnostics",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/diagnostics"
+	},
+	{
+		"id": "regressions/workflow-morning-inbound-script",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/workflow-morning-inbound-script"
+	},
+	{
+		"id": "regressions/workflow-morning-inbound-act",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "regressions/workflow-morning-inbound-act"
+	},
+	{
+		"id": "bug5-ax-redaction-before-clip",
+		"profile": "Pure",
+		"adapters": ["Pure"],
+		"phases": [1, 2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug5-ax-redaction-before-clip"
+	},
+	{
+		"id": "bug18-screenshot-history-inline-and-epoch",
+		"profile": "Pure",
+		"adapters": ["Pure"],
+		"phases": [1, 2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug18-screenshot-history-inline-and-epoch"
+	},
+	{
+		"id": "bug20-delta-instructions",
+		"profile": "Pure",
+		"adapters": ["Pure"],
+		"phases": [1, 2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug20-delta-instructions"
+	},
+	{
+		"id": "bug1-credential-origin-fence",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug1-credential-origin-fence"
+	},
+	{
+		"id": "bug2-virtualized-row-ref-recycling",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug2-virtualized-row-ref-recycling"
+	},
+	{
+		"id": "bug3-rowbound-non-downgrade",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug3-rowbound-non-downgrade"
+	},
+	{
+		"id": "bug4-21-partial-dom-scan",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug4-21-partial-dom-scan"
+	},
+	{
+		"id": "r2-b5-native-overlapping-cutoff",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "r2-b5-native-overlapping-cutoff"
+	},
+	{
+		"id": "bug6-slow-ttfb-click-nav",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug6-slow-ttfb-click-nav"
+	},
+	{
+		"id": "bug9-empty-observation-epoch-retention",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug9-empty-observation-epoch-retention"
+	},
+	{
+		"id": "bug10-viewport-resize-preserves-epoch",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug10-viewport-resize-preserves-epoch"
+	},
+	{
+		"id": "bug11-overflow-clipped-text",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug11-overflow-clipped-text"
+	},
+	{
+		"id": "bug13-14-contents-and-shadow-settle",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug13-14-contents-and-shadow-settle"
+	},
+	{
+		"id": "r2-b1-hidden-input-row-no-reuse",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "r2-b1-hidden-input-row-no-reuse"
+	},
+	{
+		"id": "r3-b10-short-clip-and-find-scrollport",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "r3-b10-short-clip-and-find-scrollport"
+	},
+	{
+		"id": "r3-b13-late-shadow-mid-wait",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "r3-b13-late-shadow-mid-wait"
+	},
+	{
+		"id": "r3-b14-fourth-child-canvas-ax",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "r3-b14-fourth-child-canvas-ax"
+	},
+	{
+		"id": "r2-b10-contents-find",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "r2-b10-contents-find"
+	},
+	{
+		"id": "r2-b12-zero-area-iframe",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "r2-b12-zero-area-iframe"
+	},
+	{
+		"id": "bug17-child-frame-canvas-ax",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug17-child-frame-canvas-ax"
+	},
+	{
+		"id": "bug7-pagemode-streamed-longpoll",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug7-pagemode-streamed-longpoll"
+	},
+	{
+		"id": "bug8-pagemode-iframe-dialog",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug8-pagemode-iframe-dialog"
+	},
+	{
+		"id": "bug15-pagemode-hidden-iframe",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug15-pagemode-hidden-iframe"
+	},
+	{
+		"id": "r2-b7-pagemode-slow-ttfb-click",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "r2-b7-pagemode-slow-ttfb-click"
+	},
+	{
+		"id": "bug16-pagemode-iframe-dependent-form",
+		"profile": "C",
+		"adapters": ["ReferencePageMode"],
+		"phases": [5],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "bug16-pagemode-iframe-dependent-form"
+	}
+]

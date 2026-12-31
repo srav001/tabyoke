@@ -1,0 +1,11 @@
+{
+	"$schema": "https://opencode.ai/config.json",
+	"snapshots": false,
+	"plugins": ["-tabyoke.browser-effect"],
+	"permissions": [
+		{ "action": "*", "resource": "*", "effect": "deny" },
+		{ "action": "browser_act", "resource": "*", "effect": "allow" },
+		{ "action": "browser_read", "resource": "*", "effect": "allow" },
+		{ "action": "browser_script", "resource": "*", "effect": "allow" }
+	]
+}

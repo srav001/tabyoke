@@ -1,0 +1,89 @@
+{
+	"shadow-ax/native/svg": [
+		{
+			"tool": "act",
+			"input": {
+				"steps": [
+					{
+						"action": "navigate",
+						"url": "http://127.0.0.1:4311/svg"
+					}
+				],
+				"screenshot": "none"
+			},
+			"reply": "Browser-use action completed.\nPage state: /svg | title \"\" | scrollY 0 of 900, viewport 900, atTop true, atBottom true | headings []\nAccessibility:\nStaticText \"SVG Revenue $4200\"\nText:\nSVG Revenue $4200",
+			"refs": "",
+			"url": "http://127.0.0.1:4311/svg",
+			"epoch": null
+		},
+		{
+			"tool": "read",
+			"input": {
+				"mode": "text",
+				"scope": "page"
+			},
+			"reply": "SVG Revenue $4200",
+			"refs": "",
+			"url": "http://127.0.0.1:4311/svg",
+			"epoch": null
+		}
+	],
+	"shadow-ax/native/plain": [
+		{
+			"tool": "act",
+			"input": {
+				"steps": [
+					{
+						"action": "navigate",
+						"url": "http://127.0.0.1:4311/plain"
+					}
+				],
+				"screenshot": "none"
+			},
+			"reply": "Browser-use action completed.\nPage state: /plain | title \"\" | scrollY 0 of 900, viewport 900, atTop true, atBottom true | headings []\nAccessibility:\nStaticText \"Plain status: GREEN-99\"\nText:\nPlain status: GREEN-99",
+			"refs": "",
+			"url": "http://127.0.0.1:4311/plain",
+			"epoch": null
+		},
+		{
+			"tool": "read",
+			"input": {
+				"mode": "text",
+				"scope": "page"
+			},
+			"reply": "Plain status: GREEN-99",
+			"refs": "",
+			"url": "http://127.0.0.1:4311/plain",
+			"epoch": null
+		}
+	],
+	"shadow-ax/native/json": [
+		{
+			"tool": "act",
+			"input": {
+				"steps": [
+					{
+						"action": "navigate",
+						"url": "http://127.0.0.1:4311/json"
+					}
+				],
+				"screenshot": "none"
+			},
+			"reply": "Browser-use action completed.\nPage state: /json | title \"\" | scrollY 0 of 900, viewport 900, atTop true, atBottom true | headings []\nAccessibility:\nStaticText \"{\\\"status\\\":\\\"JSON-88\\\"}\"\nStaticText \"Pretty-print\"\ncheckbox \"Pretty-print\"\nText:\n{\"status\":\"JSON-88\"}",
+			"refs": "",
+			"url": "http://127.0.0.1:4311/json",
+			"epoch": null
+		},
+		{
+			"tool": "read",
+			"input": {
+				"mode": "text",
+				"scope": "page"
+			},
+			"reply": "{\"status\":\"JSON-88\"}",
+			"refs": "",
+			"url": "http://127.0.0.1:4311/json",
+			"epoch": null
+		}
+	]
+}

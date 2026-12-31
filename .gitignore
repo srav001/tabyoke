@@ -1,0 +1,8 @@
+tmp/
+node_modules
+dist/
+.DS_Store
+src/generated/
+.env
+*.env
+.pnpm-store/

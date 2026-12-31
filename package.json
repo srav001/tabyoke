@@ -1,0 +1,107 @@
+{
+	"name": "tabyoke",
+	"version": "0.0.0",
+	"description": "Fast, text-first browser for coding agents over the user's installed Chromium, with an SDK, Effect and Playwright adapters and an MCP server.",
+	"keywords": [
+		"agent",
+		"ai-agents",
+		"automation",
+		"browser",
+		"browser-automation",
+		"cdp",
+		"chromium",
+		"claude-code",
+		"codex",
+		"effect",
+		"mcp",
+		"model-context-protocol",
+		"playwright",
+		"typescript"
+	],
+	"author": "Sravan Suresh",
+	"license": "MIT",
+	"type": "module",
+	"sideEffects": false,
+	"scripts": {
+		"build": "node scripts/build-inject.mjs && vp pack",
+		"check": "node scripts/build-inject.mjs && vp check && tsrs -p tsconfig.browser.json",
+		"fix": "vp check --fix",
+		"lint": "vp lint --fix",
+		"format": "vp fmt",
+		"test": "vp test",
+		"check:types": "pnpm run build && tsrs -p tests/types/node && tsrs -p tests/types/node/tsconfig.playwright.json && tsrs -p tests/types/browser",
+		"conformance": "node scripts/build-inject.mjs && tsrs -p tests/conformance/tsconfig.json && node tests/conformance/run.mjs",
+		"prepare": "vp config",
+		"validate": "pnpm run check && pnpm run test && pnpm run check:types",
+		"prepack": "pnpm run validate"
+	},
+	"files": [
+		"dist",
+		"docs",
+		"skills/SKILL.md",
+		"AGENTS.md",
+		"LICENSE",
+		"README.md",
+		"THIRD_PARTY_NOTICES.md",
+		"THIRD_PARTY_PLAYWRIGHT_LICENSE.txt"
+	],
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js",
+			"default": "./dist/index.js"
+		},
+		"./effect": {
+			"types": "./dist/effect/index.d.ts",
+			"import": "./dist/effect/index.js",
+			"default": "./dist/effect/index.js"
+		},
+		"./playwright": {
+			"types": "./dist/playwright/index.d.ts",
+			"import": "./dist/playwright/index.js",
+			"default": "./dist/playwright/index.js"
+		},
+		"./browser-sources": {
+			"types": "./dist/browser-sources/index.d.ts",
+			"import": "./dist/browser-sources/index.js",
+			"default": "./dist/browser-sources/index.js"
+		},
+		"./skill": "./skills/SKILL.md"
+	},
+	"bin": "./dist/mcp/server.js",
+	"dependencies": {
+		"better-result": "3.0.1"
+	},
+	"peerDependencies": {
+		"effect": ">=4 <5",
+		"playwright-core": ">=1.50"
+	},
+	"peerDependenciesMeta": {
+		"effect": {
+			"optional": true
+		},
+		"playwright-core": {
+			"optional": true
+		}
+	},
+	"devDependencies": {
+		"@arethetypeswrong/core": "0.18.5",
+		"@oxlint/plugins": "1.99.0",
+		"@types/node": "26.6.12",
+		"@vitest/coverage-v8": "5.1.2",
+		"effect": "4.2.3",
+		"playwright-core": "1.66.1",
+		"publint": "0.3.25",
+		"tsrs": "7.1.0",
+		"unplugin-unused": "0.6.0",
+		"vite-plus": "1.12.0"
+	},
+	"engines": {
+		"node": ">=24.9",
+		"bun": ">=1.4"
+	},
+	"packageManager": "pnpm@12.31.0",
+	"publishConfig": {
+		"access": "public"
+	}
+}

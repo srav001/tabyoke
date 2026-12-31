@@ -1,0 +1,6 @@
+{
+	"private": true,
+	"devDependencies": {
+		"@opencode/plugin": "2.6.6"
+	}
+}

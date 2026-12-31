@@ -1,0 +1,6 @@
+minimumReleaseAgeExclude:
+    - effect@4.2.3
+packages:
+    - tests/opencode
+overrides:
+    effect: 4.2.3

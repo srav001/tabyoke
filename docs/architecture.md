@@ -1,0 +1,160 @@
+# Architecture
+
+## Layers
+
+| Folder                 | Role                                                                |
+| ---------------------- | ------------------------------------------------------------------- |
+| `src/core/`            | Session control, commands, settle, refs, config, errors, privacy    |
+| `src/shared/`          | Read gate, network and download semantics shared by the drivers     |
+| `src/cdp/`             | Direct Chrome DevTools Protocol driver, and protocol logic both use |
+| `src/playwright/`      | Playwright driver                                                   |
+| `src/session.ts`       | Composition root: `createSession` builds the core session           |
+| `src/effect/`          | Effect adapter                                                      |
+| `src/mcp/`             | stdio MCP server                                                    |
+| `src/browser-sources/` | Public access to the page scripts                                   |
+
+Only `effect/` and `playwright/` import their optional packages.
+
+## One tool call
+
+1. The session's tool plan decodes the raw input into a typed command. Absent or malformed values are resolved here.
+2. The session machine admits it, queues it or refuses it.
+3. The command runner executes it against the current page through the driver: reads through the read gate, writes
+   through the write gate.
+4. After a write, settle waits for the page to become quiet.
+5. The observation is collected and refs are published.
+6. Text is redacted, clipped and returned.
+
+## Ownership
+
+Each piece of state has one owner, and others ask the owner to change it.
+
+| State                                  | Owner                                |
+| -------------------------------------- | ------------------------------------ |
+| Session phase, control, work, holds    | Session controller and its machine   |
+| Published refs and observation history | Ref machine                          |
+| Current page, dialogs, downloads       | Page controller                      |
+| Tabs                                   | Tab registry, shared by both drivers |
+| Browser process and persistent profile | Launcher and its profile lease       |
+| Teardown steps                         | Cleanup stacks                       |
+| Script runtime verification            | Script runner                        |
+
+A cleanup stack runs its steps in reverse order, runs all of them, and reports the failures together. It closes once.
+
+## State machines
+
+State is a tagged union changed by events.
+
+| Machine         | States or parts                                                                            |
+| --------------- | ------------------------------------------------------------------------------------------ |
+| Session         | Phase (`Active`, `Closing`, `Stopped`), control authority, work, holds, remote surface     |
+| Control         | `Person`, `Driving`, `Held`, `Manual`, `Moving`, `ResetFailed`, `Stopped`                  |
+| Work            | `Idle`, `Running`, `Prompted`, `Draining`                                                  |
+| Page slot       | `Starting`, `Ready`, `Recovering`, `Unavailable`, `Failed`, `Closed`                       |
+| Refs            | `Empty`, `Sampling`, `Published`, `Stale`                                                  |
+| Browser binding | `Starting`, `Live`, `Replacing`, `Terminated`                                              |
+| MCP server      | From `Cold` through `Opening` and `Ready` to `Closed`, with cancel and lost-session states |
+
+`src/core/session-machine.ts` holds the session machine. Its `transition(state, event)` is the only writer.
+
+## Read gate
+
+A read can be cancelled without leaving work behind (`src/shared/browser-semantics.ts`).
+
+1. On abort, wait briefly for the browser's reply.
+2. If it is still pending and the read can be stopped by stopping navigation, do that and wait again.
+3. Otherwise retire the document lease, and release a late result when it arrives.
+
+A document read that succeeds is checked again: if the document changed meanwhile, it fails with `PageChanged`.
+
+## Write gate
+
+Writes run one unit at a time (`src/core/control.ts`).
+
+- A unit is prepared, authorized and only then submitted: the call is not cancelled, the session still allows it,
+  and the target page is still the one that was checked.
+- A submitted unit is not interrupted. It runs to its reply or its deadline (15 s, or 60 s for long operations).
+- A failure records whether the write was `NotApplied`, `Applied` or `Uncertain`. Uncertain is the default.
+- No new write starts until the previous one has settled.
+- Progress (completed steps and the current unit) travels with the error.
+
+## Settle
+
+After a step, `src/core/settle.ts` waits for pending network requests to finish and then for the DOM to stay quiet.
+
+- Clicks and fills get up to 3 s, navigations 6 s, extended up to 9 s while navigation continues.
+- Small actions use shorter quiet windows than navigations.
+- Long-running background requests stop counting after a cutoff, so polling does not hold a reply.
+- The in-page wait is cancelled explicitly. A wait that does not stop retires the document lease.
+
+## Refs
+
+- A ref is an id such as `r3e7`: epoch 3, element 7.
+- Refs are published only for the document they were sampled from, and only refs that were advertised resolve.
+- The epoch is kept across samples of the same page and owner, so ids stay stable and replies can list only changes.
+- A change of page or control makes published refs stale or empties them.
+- A ref whose name or row text would be redacted is not published.
+
+## Injected scripts
+
+`src/core/page-functions.ts`, `activation.ts` and `renderer-input.ts` are written as page code and type-checked
+against the DOM. `scripts/build-inject.mjs` turns them into strings in `src/generated/`. Each driver installs them in
+the documents of the tabs it owns, guarded so that a second install is a no-op and a half-finished one is an error.
+
+## Cancellation
+
+An `AbortSignal` only says that someone wants to stop. The code that started the work stops it physically and waits.
+
+| Work            | Physical stop                              |
+| --------------- | ------------------------------------------ |
+| Navigation      | `Page.stopLoading`                         |
+| Screencast      | `Page.stopScreencast`                      |
+| In-page wait    | An explicit cancel message to the page     |
+| Read            | The read gate (above)                      |
+| Submitted write | Not interrupted; bounded by its deadline   |
+| Browser process | Process-group kill (`taskkill` on Windows) |
+
+## Drivers
+
+`src/core/driver.ts` defines the contract. A driver declares its capabilities, and the tool plan offers only what
+they cover.
+
+|                | Direct CDP (default)                      | Playwright                      |
+| -------------- | ----------------------------------------- | ------------------------------- |
+| Browser        | Launched by the harness, or attached to   | Supplied by the host            |
+| Transport      | Pipe for launched, WebSocket for attached | Playwright's CDP sessions       |
+| `session_mode` | Launched with a persistent profile        | No                              |
+| Downloads      | Launched only                             | `Browser` and `Context` targets |
+
+Both share tab, input, read and mutation logic from `src/cdp/`.
+
+## Scripts
+
+`browser_script` runs model code in a separate child process. The child can only ask the parent for operations in the
+session's allowance, and each one goes through the same gates as a tool call. A script is bounded by wall time (60 s),
+CPU time, memory and call count (128).
+
+The runtime for that child is chosen without starting a process, and verified once per process by the first
+`browser_script` call.
+
+## Startup
+
+An MCP server that has only listed its tools holds the protocol, the tool schemas and the config reader. The browser
+engine is imported on the first `tools/call`.
+
+## Errors
+
+Expected failures are `TaggedError` values in `Result`s (`src/core/errors.ts`), never exceptions.
+
+- `CommandFailed` wraps a cause with the progress made and any cleanup failure.
+- `CleanupFailed` lists each step that failed.
+- `HostDefect` reports a host callback that broke its contract.
+- One projection (the privacy vault, then the app target's `publicText`) rewrites an error's message, stack and
+  cause chain into a frozen copy. An error is projected when long-lived state stores it, and every `Result` from the
+  session and `host`, and every `onCleanupError` report, passes the projection again.
+
+## Privacy
+
+The privacy vault (`src/core/privacy.ts`) keeps each secret in the forms it can appear in: raw, JSON-escaped,
+URL-encoded and whitespace-collapsed. Redaction runs before clipping, so a clipped string cannot expose part of a
+secret. Journal events pass through the same vault.
