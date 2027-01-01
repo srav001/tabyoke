@@ -349,7 +349,10 @@ export async function prepareTab(params: TabParams): Promise<Result<Tab, DriverE
 					commitFirst(frame.id);
 				});
 			case 'Page.frameStoppedLoading':
-				return decodeFrameId(data).map(({ frameId }) => commitFirst(frameId));
+				return decodeFrameId(data).map((stopped) => {
+					tabState.stoppedLoading(stopped);
+					commitFirst(stopped.frameId);
+				});
 			case 'Page.frameDetached':
 				return decodeFrameDetached(data).map(({ frameId, fate }) => {
 					if (fate === 'Removed') {

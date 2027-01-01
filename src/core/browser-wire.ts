@@ -16,7 +16,10 @@ export type OutlineEntry = {
 	readonly pct: number;
 };
 
-export type RefQuery = { readonly role?: string; readonly name: string; readonly row?: string };
+export type NameQuery =
+	| { readonly _tag: 'Text'; readonly text: string }
+	| { readonly _tag: 'Pattern'; readonly source: string; readonly flags: string };
+export type RefQuery = { readonly role?: string; readonly name: NameQuery; readonly row?: string };
 export type FindRefResult =
 	| { readonly _tag: 'Found'; readonly ref: string; readonly tier: RefTier }
 	| { readonly _tag: 'BlockedBeforeInput'; readonly reason: 'Disabled' | 'Obscured' }
@@ -94,3 +97,4 @@ export type ResolveRefResult =
 	| { readonly _tag: 'BlockedBeforeInput'; readonly reason: 'StaleOrChanged' | 'Disabled' | 'Obscured' };
 
 export type ScrollTargetResult = { readonly _tag: 'Scrolled' } | { readonly _tag: 'Unavailable' };
+export type RevealRefResult = { readonly _tag: 'Revealed' } | { readonly _tag: 'InPlace' };

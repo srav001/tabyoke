@@ -489,7 +489,10 @@ describe('direct CDP physical input', () => {
 describe('direct CDP checked click', () => {
 	async function refOf(page: Page, query: { name: string; row?: string }) {
 		const found = (
-			await page.driver.evaluate('findRef', [query, 2], { _tag: 'Read', cancel: { _tag: 'None' } })
+			await page.driver.evaluate('findRef', [{ ...query, name: { _tag: 'Text', text: query.name } }, 2], {
+				_tag: 'Read',
+				cancel: { _tag: 'None' }
+			})
 		).unwrap();
 		return found._tag === 'Found' ? found : unexpected();
 	}

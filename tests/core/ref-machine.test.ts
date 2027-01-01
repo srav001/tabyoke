@@ -3,7 +3,7 @@ import { Buffer } from 'node:buffer';
 
 import { expect, test } from 'vite-plus/test';
 
-import { REF_NAME_CAP } from '../../src/core/constants.ts';
+import { LIVE_TARGET_NAME_MAX, REF_NAME_CAP } from '../../src/core/constants.ts';
 import type { CaptureCommitInput, RefBaseline, RefCandidate, RefState } from '../../src/core/ref-machine.ts';
 import {
 	commitCaptureHistory,
@@ -219,7 +219,12 @@ test('refs-byte-based-delta-and-privacy-check', function () {
 	).toMatchObject({ block: { _tag: 'None' }, items: [], advertised: new Set(), maxId: 7 });
 	const prefix = 'x'.repeat(REF_NAME_CAP - 2);
 	expect(project([candidate(7, prefix + '😀tail')], { _tag: 'None' })).toMatchObject({
-		items: [{ ref: 'r1e7', name: prefix + '�…' }]
+		block: { text: `Refs:\nr1e7 button "${prefix}�…"` },
+		items: [{ ref: 'r1e7', name: prefix + '😀tail' }]
+	});
+	const long = 'y'.repeat(LIVE_TARGET_NAME_MAX + 1);
+	expect(project([candidate(8, long)], { _tag: 'None' })).toMatchObject({
+		items: [{ ref: 'r1e8', name: long.slice(0, LIVE_TARGET_NAME_MAX - 1) + '…' }]
 	});
 });
 

@@ -63,13 +63,6 @@ export const views: readonly ViewPolicy[] = [
 	{ _tag: 'Page', forms: 'Planning' }
 ];
 
-export function asReferenceText(text: string): string {
-	if (/\bcw\b/i.test(text)) {
-		throw new Error('Our text names `cw`.');
-	}
-	return text.replaceAll(/\bbrowser(?=\.[a-z*]|`)/g, 'cw');
-}
-
 export function* goldenPolicies(): Iterable<ResolvedSessionPolicy> {
 	for (const view of views) {
 		for (const defaultScreenshot of ['None', 'Auto'] as const) {

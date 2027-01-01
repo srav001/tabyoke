@@ -200,7 +200,9 @@ describe('direct CDP driver reads', () => {
 
 		const digest = (await document.evaluate('pageDigest', [], READ)).unwrap();
 		expect(digest.title).toBe('Fixture');
-		const found = (await document.evaluate('findRef', [{ name: 'Launch' }, 1], READ)).unwrap();
+		const found = (
+			await document.evaluate('findRef', [{ name: { _tag: 'Text', text: 'Launch' } }, 1], READ)
+		).unwrap();
 		const ref = found._tag === 'Found' ? found.ref : unexpected();
 		const resolved = (await document.evaluate('resolveRef', [{ ref, epoch: 1 }, 'Strict'], READ)).unwrap();
 		expect(resolved).toMatchObject({ role: 'button', tag: 'button' });

@@ -8,6 +8,7 @@ import type { PreparedFormField, ScriptCommandRunner } from '../../src/core/comm
 import {
 	createCommandExecutor,
 	extractSourceConstantLiteral,
+	hasNoPhysicalEffects,
 	presentAdaptive,
 	REF_MESSAGES,
 	sliceDiagnostics,
@@ -2091,10 +2092,14 @@ test('script navigation, checked clicks, uploads and evaluated writes fence oper
 					_args: EvaluatorArgs<K>,
 					ctx: Parameters<PageController['evaluate']>[3]
 				) {
+					if (op === 'revealRef') {
+						// SAFETY: InPlace is one of revealRef's results.
+						return Result.ok({ _tag: 'InPlace' } as PageFunctionResult<K>);
+					}
 					if (op !== 'findInPage' || ctx._tag !== 'Write') {
 						return unexpected();
 					}
-					// SAFETY: The only evaluation is findInPage.
+					// SAFETY: The only other evaluation is findInPage.
 					const response = { count: 0, matches: [], scrolled: false } as PageFunctionResult<K>;
 					return settle(ctx.gate, ctx.unit, response);
 				}
@@ -2790,6 +2795,13 @@ test('a takeover during a fill says the rest was not filled, one after it says t
 		]);
 		expect((await session.close()).isOk()).toBe(true);
 	}
+});
+
+test('a view-only reveal has no physical effect unless its outcome is uncertain', function () {
+	const reveal = { stepIndex: 0, op: 'reveal', deadlineMs: 1, units: { _tag: 'ViewOnly' } } as const;
+	expect(hasNoPhysicalEffects({ _tag: 'Applied', ...reveal })).toBe(true);
+	expect(hasNoPhysicalEffects({ _tag: 'Prepared', ...reveal })).toBe(true);
+	expect(hasNoPhysicalEffects({ _tag: 'SubmittedUncertain', ...reveal })).toBe(false);
 });
 
 test('projects each batch line once into the partial output, joined as before', async function () {

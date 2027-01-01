@@ -301,7 +301,10 @@ describe('Playwright adapter', () => {
 		const selected = selectedOf(callerOwned);
 		const lease = (await selected.acquire(new AbortController().signal)).unwrap();
 		expect(lease.driver.capabilities.operations.steps.size).toBe(0);
-		const refused = await lease.driver.evaluate('findRef', [{ name: 'Launch' }, 1], { _tag: 'Read', cancel: NONE });
+		const refused = await lease.driver.evaluate('findRef', [{ name: { _tag: 'Text', text: 'Launch' } }, 1], {
+			_tag: 'Read',
+			cancel: NONE
+		});
 		expect(refused.isErr() && refused.error._tag).toBe('UnsupportedCapability');
 		const image = (await lease.driver.image(NONE, NONE)).unwrap();
 		expect(Array.from(image.slice(0, 2))).toEqual([255, 216]);
@@ -328,7 +331,10 @@ describe('Playwright adapter', () => {
 		const { adapter } = await ownedPage();
 		const { lease } = await writeTarget(adapter);
 		const result = (
-			await lease.driver.evaluate('findRef', [{ name: 'Launch' }, 1], { _tag: 'Read', cancel: NONE })
+			await lease.driver.evaluate('findRef', [{ name: { _tag: 'Text', text: 'Launch' } }, 1], {
+				_tag: 'Read',
+				cancel: NONE
+			})
 		).unwrap();
 		expect(result).toMatchObject({ _tag: 'Found', tier: 'Direct' });
 		const quiet = lease.driver.startQuiet(
@@ -1788,7 +1794,10 @@ describe('Playwright adapter', () => {
 		const { adapter, page } = await ownedPage();
 		const driver = (await writeTarget(adapter)).lease.driver;
 		function find(name: string) {
-			return driver.evaluate('findRef', [{ name }, 12], { _tag: 'Read', cancel: NONE });
+			return driver.evaluate('findRef', [{ name: { _tag: 'Text', text: name } }, 12], {
+				_tag: 'Read',
+				cancel: NONE
+			});
 		}
 		await page.evaluate(() => {
 			const fixture = document.createElement('div');

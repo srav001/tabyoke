@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 
 import { Result } from 'better-result';
 
-import type { RefQuery } from './browser-wire.ts';
+import type { NameQuery, RefQuery } from './browser-wire.ts';
 import { killProcessGroup } from './cleanup.ts';
 import type { ProcessGroupTarget } from './cleanup.ts';
 import { canCapture, hasNoPhysicalEffects, isSettledBeforeUnload, REF_MESSAGES } from './commands.ts';
@@ -30,7 +30,8 @@ import {
 	SCRIPT_RSS_POLL_OTHER_MS,
 	SCRIPT_WALL_MS,
 	SCRIPT_MAX_LOG_BYTES,
-	SCRIPT_MAX_OUTPUT_BYTES
+	SCRIPT_MAX_OUTPUT_BYTES,
+	LIVE_TARGET_NAME_MAX
 } from './constants.ts';
 import type { JobRuntime, PromptAfter, PromptLookup } from './control.ts';
 import {
@@ -106,7 +107,11 @@ const GUEST_INIT_SOURCE = `
   'use strict';
   const parse = JSON.parse;
   const stringify = JSON.stringify;
+  const typeTag = Function.prototype.call.bind(Object.prototype.toString);
   const ops = ${JSON.stringify(SCRIPT_OPS)};
+  function encodeArg(key, value) {
+    return typeTag(value) === '[object RegExp]' ? { regexp: value.source, flags: value.flags } : value;
+  }
   let seq = 0;
   const pending = new Map();
   function decodeResponse(line) {
@@ -136,7 +141,7 @@ const GUEST_INIT_SOURCE = `
       return new Promise(function(resolve, reject) {
         let payload;
         try {
-          payload = stringify(args);
+          payload = stringify(args, encodeArg);
         } catch {
           reject(new TypeError('Arguments to browser.' + op + ' must be JSON-serializable.'));
           return;
@@ -1200,6 +1205,7 @@ const SCRIPT_PLANNING_FILL_ERROR = 'Planning forms take plain text values (<= 40
 const SCRIPT_FILL_ERROR = 'Use browser.fill([{ target, text }], { submit? }) with 1 to 12 controls.';
 const REF_FAILURE_CODES = ['Disabled', 'Obscured', 'StaleOrChanged'] as const;
 const OBSERVE_HINT = 'Call browser.observe() before retrying.';
+const INVALID_TARGET_MESSAGE = `Target must be a ref string such as 'r1e2' (a refs entry's .ref), { name, role?, row? } with name as text (<= ${LIVE_TARGET_NAME_MAX} chars) or a RegExp, role <= 64 and row <= 256 chars, or { x, y }.`;
 type BridgeResult<T> = Result<T, BrowserError | BridgeError>;
 type OpenPrompt = Extract<PromptLookup, { _tag: 'Open' }>;
 
@@ -1232,6 +1238,21 @@ function promptObservation(prompt: Prompt): ScriptData {
 
 function isBoundedString(value: JsonValue | undefined, max: number): value is string {
 	return isString(value) && value.length <= max;
+}
+
+function decodeTargetName(value: JsonValue | undefined): NameQuery | typeof NONE {
+	if (isBoundedString(value, LIVE_TARGET_NAME_MAX)) {
+		return { _tag: 'Text', text: value };
+	}
+	if (!isRecord(value)) {
+		return NONE;
+	}
+	const { regexp, flags } = value;
+	return isBoundedString(regexp, LIVE_TARGET_NAME_MAX) &&
+		isString(flags) &&
+		Result.try(() => new RegExp(regexp, flags)).isOk()
+		? { _tag: 'Pattern', source: regexp, flags }
+		: NONE;
 }
 
 const TRAVEL_OPS: ReadonlySet<string> = new Set(['navigate', 'back', 'forward', 'reload']);
@@ -1564,13 +1585,11 @@ export function createScriptCommandRunner(deps: {
 				raw: JsonValue | undefined,
 				pinned: { readonly _tag: 'Pinned'; readonly generation: DocumentId } | typeof NONE = NONE
 			): Promise<BridgeResult<SpatialTarget>> {
-				if (isString(raw)) {
-					return REF_PATTERN.test(raw)
-						? Result.ok({ _tag: 'Ref', ref: raw })
-						: Result.err(invalid('ref must be a valid ID from browser.observe().'));
+				if (isString(raw) && REF_PATTERN.test(raw)) {
+					return Result.ok({ _tag: 'Ref', ref: raw });
 				}
-				if (!isRecord(raw)) {
-					return Result.err(invalid('Target must be a ref string, { name, role?, row? }, or { x, y }.'));
+				if (!isRecord(raw) || raw.ref !== undefined) {
+					return Result.err(invalid(INVALID_TARGET_MESSAGE));
 				}
 				const { x, y, name, role, row } = raw;
 				if (x !== undefined || y !== undefined) {
@@ -1578,18 +1597,15 @@ export function createScriptCommandRunner(deps: {
 						? Result.ok({ _tag: 'Point', x, y })
 						: Result.err(invalid('Point target requires finite x and y numbers.'));
 				}
+				const wanted = decodeTargetName(name);
 				if (
-					!isBoundedString(name, 256) ||
+					wanted._tag === 'None' ||
 					(role !== undefined && !isBoundedString(role, 64)) ||
 					(row !== undefined && !isBoundedString(row, 256))
 				) {
-					return Result.err(
-						invalid(
-							'Target object requires a string name (<= 256 chars) with optional role (<= 64) and row (<= 256).'
-						)
-					);
+					return Result.err(invalid(INVALID_TARGET_MESSAGE));
 				}
-				const query: RefQuery = { name, role, row };
+				const query: RefQuery = { name: wanted, role, row };
 				return read<SpatialTarget>(function lookup(signal) {
 					return Result.gen(async function* () {
 						const generation =
@@ -1608,7 +1624,7 @@ export function createScriptCommandRunner(deps: {
 								return Result.err(
 									catchable(
 										'Ambiguous',
-										`Target matched ${found.count} controls; add role or row to disambiguate.`,
+										`Target matched ${found.count} controls; narrow it with role or row, or pass one ref from browser.observe().`,
 										'Provide row or role, or use an exact ref from browser.observe().'
 									)
 								);
@@ -1624,7 +1640,7 @@ export function createScriptCommandRunner(deps: {
 								return Result.err(
 									catchable(
 										'NotFound',
-										'No matching control found on the current screen.',
+										'No matching control found on the page.',
 										'Call browser.observe() to inspect visible controls.'
 									)
 								);

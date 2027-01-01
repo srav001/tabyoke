@@ -58,6 +58,30 @@ function routes(request: IncomingMessage, response: ServerResponse) {
 		html(
 			`<!doctype html><title>Framed</title><iframe src="${new URL(path, origin).searchParams.get('child')}"></iframe>`
 		);
+	} else if (path === '/hop') {
+		html('<!doctype html><title>Hop</title><script>location.replace("/a")</script>');
+	} else if (path === '/hop-twice') {
+		html('<!doctype html><title>Hop</title><script>location.replace("/hop")</script>');
+	} else if (path === '/hop-renamed') {
+		html('<!doctype html><script>location.replace("/a"); history.replaceState(null, "", "/renamed")</script>');
+	} else if (path === '/hop-held') {
+		html('<!doctype html><title>Hop</title><script>location.replace("/held")</script>');
+	} else if (path.startsWith('/hop-dead?')) {
+		const port = new URL(path, origin).searchParams.get('port');
+		html(`<!doctype html><title>Hop</title><script>location.replace("http://127.0.0.1:${port}/sso")</script>`);
+	} else if (path === '/hop-download') {
+		html('<!doctype html><title>Get</title><script>location.replace("/download")</script><p>Starting</p>');
+	} else if (path === '/hop-on-return') {
+		html(
+			'<!doctype html><script>if (sessionStorage.seen) location.replace("/a"); sessionStorage.seen = 1</script>'
+		);
+	} else if (path === '/missing') {
+		// EDGE_CASE: A static host's 404 page sends the path to the app root, which writes it back (spa-github-pages).
+		response
+			.writeHead(404, { 'Content-Type': 'text/html' })
+			.end('<!doctype html><script>location.replace("/?/a")</script>');
+	} else if (path === '/?/a') {
+		html(PAGE + '<script>history.replaceState(null, "", "/a")</script>');
 	} else if (path === '/held' || holding.has(path)) {
 		held.add(() => html(PAGE));
 	} else {
@@ -87,6 +111,14 @@ function release() {
 		answer();
 	}
 	held.clear();
+}
+
+async function freePort() {
+	const probe = createServer();
+	await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+	const address = probe.address();
+	await new Promise((resolve) => probe.close(resolve));
+	return address === null || isString(address) ? unexpected() : address.port;
 }
 
 async function open(args: readonly string[] = []) {
@@ -232,6 +264,55 @@ describe('cdp-navigation-arrival-matrix', () => {
 			'Page.navigate',
 			'Page.navigateToHistoryEntry'
 		]);
+	});
+
+	test('a document that replaces itself while loading arrives at the page it sends to', async () => {
+		const browser = await open();
+		const paths = ['/hop', '/hop-twice', '/missing', '/hop-renamed'];
+		for (const [index, path] of paths.entries()) {
+			expect((await browser.go(path)).unwrap()).toEqual(moved(index + 1));
+			expect(browser.tab.publication.get().url).toBe(origin + '/a');
+		}
+		expect(browser.navigations()).toEqual(paths.map(() => 'Page.navigate'));
+	});
+
+	test('a document whose own redirect fails, as into a download, arrives where it is', async () => {
+		const browser = await open();
+		expect((await browser.go('/hop-download')).unwrap()).toEqual(moved(1));
+		expect(browser.tab.publication.get().url).toBe(origin + '/hop-download');
+	});
+
+	test('a document whose own redirect cannot connect rejects with the net error', async () => {
+		const path = `/hop-dead?port=${await freePort()}`;
+		const browser = await open();
+		const failed = await browser.go(path);
+		expect(Result.isError(failed) && failed.error.cause.message).toBe(
+			gotoFailure(origin + path, 'net::ERR_CONNECTION_REFUSED')
+		);
+	});
+
+	test('a document whose own redirect is stopped arrives where it is, without waiting out the limit', async () => {
+		const browser = await open();
+		const stop = new AbortController();
+		const later = setTimeout(() => stop.abort('stopped'), 500);
+		onTestFinished(() => {
+			clearTimeout(later);
+			release();
+		});
+		const from = performance.now();
+		expect((await browser.go('/hop-held', { signal: stop.signal })).unwrap()).toEqual(moved(1));
+		const ms = performance.now() - from;
+		expect(ms).toBeGreaterThanOrEqual(490);
+		expect(ms).toBeLessThan(5_000);
+		expect(browser.tab.publication.get().url).toBe(origin + '/hop-held');
+	});
+
+	test('back to a document that redirects on return arrives at the page it sends to', async () => {
+		const browser = await open();
+		(await browser.go('/hop-on-return')).unwrap();
+		(await browser.go('/b')).unwrap();
+		expect((await browser.run(BACK)).unwrap()).toEqual(moved(3));
+		expect(browser.tab.publication.get().url).toBe(origin + '/a');
 	});
 
 	test('back to a document whose request fails rejects at once with the net error', async () => {
@@ -432,13 +513,6 @@ describe('cdp-navigation-arrival-matrix', () => {
 		}
 	);
 
-	async function freePort() {
-		const probe = createServer();
-		await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
-		const address = probe.address();
-		await new Promise((resolve) => probe.close(resolve));
-		return address === null || isString(address) ? unexpected() : address.port;
-	}
 	function watched(url: string): PhysicalTravelIntent {
 		return { _tag: 'Watched', load: { _tag: 'Address', url, document: 'MayReuse' }, url };
 	}

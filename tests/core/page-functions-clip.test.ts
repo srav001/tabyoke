@@ -1,6 +1,7 @@
+import type { Page } from 'playwright-core';
 import { expect, test } from 'vite-plus/test';
 
-import type { FindInPageResult, FindRefResult, RefCandidate } from '../../src/core/browser-wire.ts';
+import type { FindInPageResult, FindRefResult, RefCandidate, ResolveRefResult } from '../../src/core/browser-wire.ts';
 import { nativeInitScript, pageCall } from '../../src/generated/injected-sources.ts';
 import { launchFixtureChromium } from '../fixtures/playwright.ts';
 
@@ -234,6 +235,18 @@ cases.push(
 	}
 );
 
+// EDGE_CASE: A live target also finds a clipped control, which stays refused until something scrolls it into view.
+async function actionable(page: Page, name: string, epoch: number) {
+	const found = await page.evaluate<FindRefResult>(
+		pageCall('findRef', [{ name: { _tag: 'Text', text: name }, role: 'button' }, epoch])
+	);
+	if (found._tag !== 'Found') {
+		return false;
+	}
+	const target = { ref: found.ref, epoch };
+	return (await page.evaluate<ResolveRefResult>(pageCall('resolveRef', [target, 'Strict'])))._tag === 'Resolved';
+}
+
 test.each(cases)('uses the frame aperture without losing other clipping: $name', async ({ html, visible, args }) => {
 	const browser = await launchFixtureChromium(args);
 	try {
@@ -246,14 +259,10 @@ test.each(cases)('uses the frame aperture without losing other clipping: $name',
 			pageCall('pageDigest', [null, { _tag: 'Sample', epoch: 1, sample: 1, acceptedSample: 0 }, true])
 		);
 		const names = digest.refs.map((ref) => ref.name);
-		const save = await page.evaluate<FindRefResult>(pageCall('findRef', [{ name: 'Save', role: 'button' }, 2]));
-		const pastEdge = await page.evaluate<FindRefResult>(
-			pageCall('findRef', [{ name: 'Past edge', role: 'button' }, 3])
-		);
 		expect.soft(names.includes('Save')).toBe(visible);
-		expect.soft(save._tag === 'Found').toBe(visible);
+		expect.soft(await actionable(page, 'Save', 2)).toBe(visible);
 		expect.soft(names).not.toContain('Past edge');
-		expect(pastEdge._tag).not.toBe('Found');
+		expect(await actionable(page, 'Past edge', 3)).toBe(false);
 	} finally {
 		await browser.close();
 	}

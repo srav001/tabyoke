@@ -728,9 +728,9 @@ type GateEvent =
 	| { readonly _tag: 'CompleteStep'; readonly step: StepCompletion };
 
 function confirmUnits(units: UnitProgress, applied: number): UnitProgress {
-	return units._tag === 'Single'
-		? units
-		: { ...units, applied: Math.min(units.total, Math.max(units.applied, applied)) };
+	return units._tag === 'Multi'
+		? { ...units, applied: Math.min(units.total, Math.max(units.applied, applied)) }
+		: units;
 }
 
 function transitionGate(state: GateState, event: GateEvent): GateState {
@@ -746,7 +746,12 @@ function transitionGate(state: GateState, event: GateEvent): GateState {
 			const { stepIndex, op, units, deadlineMs } = event;
 			let progress = units;
 			if (unit._tag !== 'Idle' && unit.stepIndex === stepIndex) {
-				const applied = unit.units._tag === 'Multi' ? unit.units.applied : unit._tag === 'Applied' ? 1 : 0;
+				const applied =
+					unit.units._tag === 'Multi'
+						? unit.units.applied
+						: unit._tag === 'Applied' && unit.units._tag === 'Single'
+							? 1
+							: 0;
 				progress =
 					units._tag === 'Multi'
 						? confirmUnits({ ...units, total: Math.max(units.total, applied) }, applied)

@@ -6,6 +6,7 @@ import type { Send } from '../cdp/input.ts';
 import {
 	decodeContextCreated,
 	decodeContextDestroyed,
+	decodeFrameId,
 	decodeFrameNavigated,
 	decodeFrameTree,
 	decodeLayoutMetrics,
@@ -299,6 +300,7 @@ export async function prepareTab(
 		liveRealm: realm.live
 	};
 	listenProtocol(stack, cdp, 'Page.lifecycleEvent', decodeLifecycle, tabState.lifecycle);
+	listenProtocol(stack, cdp, 'Page.frameStoppedLoading', decodeFrameId, tabState.stoppedLoading);
 	listenProtocol(stack, cdp, 'Page.frameStartedNavigating', decodeStartedNavigating, tabState.startedNavigating);
 	let sizing = Promise.resolve();
 	function onResized() {

@@ -41,7 +41,7 @@ export function definePage(check: Check): void {
 
 	check('r2-b7-pagemode-slow-ttfb-click', async ({ command }) => {
 		const elapsed = await slowNavigation(command);
-		return `Page Mode settled on 3.6s slow destination in ${elapsed}ms`;
+		return `Page Mode settled on a 7s slow destination in ${elapsed}ms`;
 	});
 
 	check('bug16-pagemode-iframe-dependent-form', async ({ command }) => {

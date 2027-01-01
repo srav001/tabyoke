@@ -2,10 +2,10 @@ import { Result } from 'better-result';
 
 import {
 	LEASE_RETIRE_TIMEOUT_MS,
+	NAVIGATION_RESPONSE_TIMEOUT_MS,
 	SETTLE_ACTION_BUDGET_MS,
 	SETTLE_CANCEL_WAIT_MS,
 	SETTLE_NAVIGATION_BUDGET_MS,
-	SETTLE_NAVIGATION_CAP_MS,
 	SETTLE_QUIET_ACTION,
 	SETTLE_QUIET_MICRO,
 	SETTLE_QUIET_NAVIGATION
@@ -60,8 +60,18 @@ export type StepSettle =
 	| { readonly _tag: 'Action' | 'Micro'; readonly policy: SettlePolicy };
 
 export type SettleDeadline =
-	| { readonly _tag: 'Action'; readonly at: number; readonly cap: number; readonly generation: DocumentId }
+	| {
+			readonly _tag: 'Action' | 'Landing';
+			readonly at: number;
+			readonly cap: number;
+			readonly generation: DocumentId;
+	  }
+	| { readonly _tag: 'Navigating'; readonly at: number; readonly resumeAt: number; readonly generation: DocumentId }
 	| { readonly _tag: 'Fixed'; readonly at: number };
+
+export type SettleDocument =
+	| { readonly _tag: 'NotReady' }
+	| { readonly _tag: 'Ready'; readonly generation: DocumentId; readonly navigation: NavigationPhase };
 
 export type DomQuietAfter =
 	| { readonly _tag: 'Immediate' }
@@ -168,16 +178,37 @@ export function settleBudgetForStep(step: StepSettle):
 	}
 }
 
-export function settleDeadlineTransition(
-	state: SettleDeadline,
-	generation: DocumentId,
-	navigation: NavigationPhase,
-	now: number
-): SettleDeadline {
-	if (state._tag !== 'Action' || (state.generation === generation && navigation === 'Committed')) {
+export function settleDeadlineTransition(state: SettleDeadline, doc: SettleDocument, now: number): SettleDeadline {
+	if (state._tag === 'Fixed') {
 		return state;
 	}
-	return { _tag: 'Fixed', at: Math.min(state.cap, Math.max(state.at, now + SETTLE_NAVIGATION_BUDGET_MS)) };
+	const cap = state._tag === 'Navigating' ? state.at : state.cap;
+	const resumeAt = state._tag === 'Navigating' ? state.resumeAt : state.at;
+	const { generation } = state;
+	if (doc._tag === 'NotReady') {
+		return state._tag === 'Landing' ? { _tag: 'Navigating', at: cap, resumeAt, generation } : state;
+	}
+	if (doc.generation !== generation) {
+		const at = Math.min(cap, Math.max(resumeAt, now + SETTLE_NAVIGATION_BUDGET_MS));
+		return doc.navigation === 'Provisional'
+			? { _tag: 'Navigating', at: cap, resumeAt: at, generation: doc.generation }
+			: { _tag: 'Action', at, cap, generation: doc.generation };
+	}
+	if (doc.navigation === 'Provisional') {
+		return state._tag === 'Navigating' ? state : { _tag: 'Navigating', at: cap, resumeAt, generation };
+	}
+	if (state._tag !== 'Navigating') {
+		return state;
+	}
+	// EDGE_CASE: A failed navigation commits its error page, and a commit its document, just after the old document reports it ended.
+	const landing = now + SETTLE_QUIET_NAVIGATION.networkMs + SETTLE_QUIET_NAVIGATION.domMs;
+	return { _tag: 'Landing', at: Math.min(cap, Math.max(resumeAt, landing)), cap, generation };
+}
+
+function settleDocument(slot: SettleSlot): SettleDocument {
+	return slot._tag === 'Ready'
+		? { _tag: 'Ready', generation: slot.document.generation, navigation: slot.activityNow().navigation }
+		: slot;
 }
 
 export function isQuietUnchanged(policy: SettlePolicy, doc: DocumentIdentity, activity: Activity): boolean {
@@ -278,21 +309,17 @@ export async function runSettle(params: SettleParams): Promise<SettleOutcome> {
 	const { policy, mode, cancelSignal } = params;
 	const clock = params.clock ?? (() => performance.now());
 	const started = clock();
-	const initial = params.getSlot();
 	const at = started + params.limitMs;
 	const base: SettleDeadline =
 		policy._tag === 'Action'
 			? {
 					_tag: 'Action',
 					at,
-					cap: started + Math.max(params.limitMs, SETTLE_NAVIGATION_CAP_MS),
+					cap: started + NAVIGATION_RESPONSE_TIMEOUT_MS + SETTLE_NAVIGATION_BUDGET_MS,
 					generation: policy.generation
 				}
 			: { _tag: 'Fixed', at };
-	let deadline =
-		initial._tag === 'Ready'
-			? settleDeadlineTransition(base, initial.document.generation, initial.activityNow().navigation, started)
-			: base;
+	let deadline = settleDeadlineTransition(base, settleDocument(params.getSlot()), started);
 
 	const completion = Promise.withResolvers<SettleOutcome>();
 	const feeds: Record<FeedName, () => void> = {
@@ -327,8 +354,8 @@ export async function runSettle(params: SettleParams): Promise<SettleOutcome> {
 		timer = setTimeout(() => dispatch({ _tag: 'Expired' }), Math.max(0, Math.ceil(deadline.at - clock())));
 	}
 
-	function extend(generation: DocumentId, navigation: NavigationPhase) {
-		const next = settleDeadlineTransition(deadline, generation, navigation, clock());
+	function extend(doc: SettleDocument) {
+		const next = settleDeadlineTransition(deadline, doc, clock());
 		if (next !== deadline) {
 			deadline = next;
 			armTimer();
@@ -577,9 +604,7 @@ export async function runSettle(params: SettleParams): Promise<SettleOutcome> {
 				return;
 			case 'Slot': {
 				const next = event.slot;
-				if (next._tag === 'Ready') {
-					extend(next.document.generation, 'Committed');
-				}
+				extend(settleDocument(next));
 				if (sameSettleSlot(observed._tag === 'NotReady' ? NOT_READY : observed.slot, next)) {
 					return;
 				}
@@ -602,7 +627,7 @@ export async function runSettle(params: SettleParams): Promise<SettleOutcome> {
 				const next = event.activity;
 				const before = observed;
 				const { slot } = before;
-				extend(slot.document.generation, next.navigation);
+				extend({ _tag: 'Ready', generation: slot.document.generation, navigation: next.navigation });
 				observed = { _tag: 'Observed', slot, activity: next };
 				if (next.navigation === 'Provisional') {
 					return;

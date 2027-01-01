@@ -35,7 +35,8 @@ const PAGES = new Map([
 			`localStorage.setItem('seen', 'kept')</script>`
 	],
 	['/js-redir', `<script>location.replace('/landed')</script>`],
-	['/meta-redir', `<meta http-equiv="refresh" content="0;url=/landed">`]
+	['/meta-redir', `<meta http-equiv="refresh" content="0;url=/landed">`],
+	['/hop-download', `<h1>marker /hop-download end</h1><script>location.replace('/download')</script>`]
 ]);
 const hung = new Set<string>();
 const reached = new Map<string, () => void>();
@@ -754,6 +755,14 @@ describe.each(['cdp', 'playwright'] as const)('a navigation with no response on 
 		expect(await opened.read()).toContain('marker /kept end');
 		await opened.visit('/after');
 		expect(await opened.read()).toContain('marker /after end');
+	}, 40_000);
+
+	test('stays at once on a page whose own redirect becomes a download', async () => {
+		const opened = await open(driver);
+		const from = performance.now();
+		(await opened.act({ action: 'navigate', url: origin + '/hop-download' })).unwrap();
+		expect(performance.now() - from).toBeLessThan(5_000);
+		expect(await opened.read()).toContain('marker /hop-download end');
 	}, 40_000);
 
 	test('replaces the lease of a write that timed out, so the next call works', async () => {

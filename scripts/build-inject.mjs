@@ -93,7 +93,7 @@ const descriptors = runInNewContext(
 		removeEventListener() {}
 	}
 );
-assert.deepEqual([pageIds.length, helperIds.length, descriptors.length], [13, 12, 8], 'Injection inventory');
+assert.deepEqual([pageIds.length, helperIds.length, descriptors.length], [14, 12, 8], 'Injection inventory');
 
 const native = guarded(
 	'tabyoke.installed',

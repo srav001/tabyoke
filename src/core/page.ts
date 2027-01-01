@@ -3679,23 +3679,26 @@ export function createPageController(deps: PageControllerDependencies) {
 		args: EvaluatorArgs<K>,
 		ctx: EvaluationContext
 	): Promise<Result<PageFunctionResult<K>, MoveError>> {
-		const effect = rendererEffect(op, args);
+		const mutates = changesDocument(op, args);
 		const target = slot.resolveWriteTarget(document);
 		if (target.isErr()) {
 			return target;
 		}
 		if (ctx._tag === 'Read') {
-			return effect !== 'ReadOnly'
+			return mutates
 				? Result.err(refusedError('This read cannot modify the document.'))
 				: refs.evaluateRead(target.value, op, args, ctx.cancel);
 		}
 		const result = await target.value.lease.driver.evaluate(op, args, { ...ctx, target: target.value });
 		if (
 			result.isOk() &&
-			(effect === 'Write' ||
-				(effect === 'ScrollOnMatch' &&
-					// SAFETY: Only a findInPage request can select ScrollOnMatch; evaluate returns that operation's result.
-					(result.value as PageFunctionResult<'findInPage'>).scrolled))
+			mutates &&
+			(op === 'findInPage'
+				? // SAFETY: evaluate returns the result of the operation it was asked for.
+					(result.value as PageFunctionResult<'findInPage'>).scrolled
+				: op !== 'revealRef' ||
+					// SAFETY: evaluate returns the result of the operation it was asked for.
+					(result.value as PageFunctionResult<'revealRef'>)._tag === 'Revealed')
 		) {
 			refs.clearScreen(document.generation);
 		}
@@ -4484,10 +4487,6 @@ function routeFor(
 
 function rendererRoute(value: boolean) {
 	return value ? ({ _tag: 'RouteSucceeded' } as const) : ({ _tag: 'RouteDidNotApply' } as const);
-}
-
-function rendererEffect<K extends EvaluatorOp>(op: K, args: EvaluatorArgs<K>): 'ReadOnly' | 'ScrollOnMatch' | 'Write' {
-	return !changesDocument(op, args) ? 'ReadOnly' : op === 'findInPage' ? 'ScrollOnMatch' : 'Write';
 }
 
 type NavigationPlan =

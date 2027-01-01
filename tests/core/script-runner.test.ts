@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { Result } from 'better-result';
 import { expect, onTestFinished, test, vi } from 'vite-plus/test';
 
+import type { RefQuery } from '../../src/core/browser-wire.ts';
 import { createCleanupStack } from '../../src/core/cleanup.ts';
 import type { ClipboardReadBundle, CommandScriptSharedOps, PresentedCommandReply } from '../../src/core/commands.ts';
 import { normalizePolicy } from '../../src/core/config.ts';
@@ -1943,7 +1944,7 @@ test('read tags normalize to booleans and name lookup keeps all five verdicts di
 	let queries = 0;
 	f.page.findRef = async function find(_, query) {
 		if (queries === 0) {
-			expect(query.name).toBe('');
+			expect(query.name).toEqual({ _tag: 'Text', text: '' });
 		}
 		return Result.ok(fixtureRow(lookups, queries++, 'name lookup'));
 	};
@@ -1957,11 +1958,15 @@ test('read tags normalize to booleans and name lookup keeps all five verdicts di
 	f.shared.runReadText = async () => {
 		return Result.ok({ ...fixtureRow(tags, read++, 'region read'), redacted: 'text' });
 	};
+	const INVALID_TARGET = expect.stringContaining("Target must be a ref string such as 'r1e2' (a refs entry's .ref)");
 	const result = returned(
 		await f.run(`
 		const verdicts = [];
 		for (const name of ["","missing","blocked","ambiguous","incomplete","x".repeat(257)]) {
 			try { verdicts.push(await browser.click({name})); } catch(error) { verdicts.push([error.code,error.message,error.hint]); }
+		}
+		for (const target of ["Save", { ref: "r1e2" }, { ref: "r1e2", role: "button", name: "Save" }]) {
+			try { verdicts.push(await browser.click(target)); } catch(error) { verdicts.push([error.code,error.message,error.hint]); }
 		}
 		return [verdicts, await Promise.all(Array.from({length:4}, () => browser.read()))];
 	`)
@@ -1971,7 +1976,7 @@ test('read tags normalize to booleans and name lookup keeps all five verdicts di
 			{ ok: true, url: URL },
 			[
 				'NotFound',
-				'No matching control found on the current screen.',
+				'No matching control found on the page.',
 				'Call browser.observe() to inspect visible controls.'
 			],
 			[
@@ -1981,7 +1986,7 @@ test('read tags normalize to booleans and name lookup keeps all five verdicts di
 			],
 			[
 				'Ambiguous',
-				'Target matched 3 controls; add role or row to disambiguate.',
+				'Target matched 3 controls; narrow it with role or row, or pass one ref from browser.observe().',
 				'Provide row or role, or use an exact ref from browser.observe().'
 			],
 			[
@@ -1989,11 +1994,46 @@ test('read tags normalize to booleans and name lookup keeps all five verdicts di
 				'Page exceeded the element scan limit, so live target lookup could not verify uniqueness.',
 				'Call browser.observe() and target a visible ref directly.'
 			],
-			['InvalidArguments', expect.stringContaining('256'), null]
+			['InvalidArguments', expect.stringContaining('256'), null],
+			['InvalidArguments', INVALID_TARGET, null],
+			['InvalidArguments', INVALID_TARGET, null],
+			['InvalidArguments', INVALID_TARGET, null]
 		],
 		tags.map((tag) => ({ found: tag.found === 'Yes', truncated: tag.truncated === 'Yes', text: 'text' }))
 	]);
 	expect([queries, read, f.commands.length]).toEqual([5, 4, 1]);
+});
+
+test('passes a RegExp live-target name to lookup with its flags and refuses bad patterns', async () => {
+	const f = fixture();
+	const queries: RefQuery[] = [];
+	f.page.findRef = async function find(_, query) {
+		queries.push(query);
+		return Result.ok({ _tag: 'Missing' } as const);
+	};
+	const result = returned(
+		await f.run(`
+		const codes = [];
+		for (const name of [/cart/gi, /x/dmsuy, { regexp: "(", flags: "" }, { regexp: "x", flags: "z" }, { regexp: "x", flags: "gg" }, { regexp: "x".repeat(257), flags: "" }]) {
+			try { await browser.click({ name }); } catch (error) { codes.push(error.code); }
+		}
+		try { await browser.find(/cart/); } catch (error) { codes.push(error.code); }
+		return codes;
+	`)
+	);
+	expect(result).toEqual([
+		'NotFound',
+		'NotFound',
+		'InvalidArguments',
+		'InvalidArguments',
+		'InvalidArguments',
+		'InvalidArguments',
+		'InvalidArguments'
+	]);
+	expect(queries).toEqual([
+		{ name: { _tag: 'Pattern', source: 'cart', flags: 'gi' } },
+		{ name: { _tag: 'Pattern', source: 'x', flags: 'dmsuy' } }
+	]);
 });
 
 test.each(['downloads', 'tabs', 'clipboard'] as const)(

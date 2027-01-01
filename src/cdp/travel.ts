@@ -40,6 +40,7 @@ export type TravelDestination =
 			readonly direction: 'back' | 'forward';
 			readonly id: number;
 			readonly url: string;
+			readonly from: number;
 	  };
 
 export async function prepareTravel(
@@ -56,7 +57,7 @@ export async function prepareTravel(
 		const next = entries[intent.direction];
 		return next._tag === 'Absent'
 			? Result.err(refusedError(noHistoryEntry(intent.direction)))
-			: Result.ok({ _tag: 'History', direction: intent.direction, ...next.value });
+			: Result.ok({ _tag: 'History', direction: intent.direction, ...next.value, from: entries.current.id });
 	});
 }
 
@@ -131,8 +132,9 @@ type Arrival = () => Result<TravelResult['arrival'], ReturnType<typeof pageChang
 type Match =
 	| { readonly _tag: 'Loader'; readonly id: string }
 	| { readonly _tag: 'History' | 'Within'; readonly url: string };
-type Witness = Extract<Match, { _tag: 'Loader' }> | { readonly _tag: 'Within'; readonly url: string };
+type Witness = { readonly _tag: 'Loader' } | { readonly _tag: 'Within'; readonly url: string };
 type DocumentRequest = { readonly _tag: 'Unseen' } | { readonly _tag: 'Seen'; readonly id: string };
+const UNSEEN: DocumentRequest = { _tag: 'Unseen' };
 interface TravelState {
 	readonly halt: 'None' | 'Stopped';
 	readonly progress: Progress;
@@ -143,7 +145,7 @@ type Progress =
 	| { readonly _tag: 'Matching'; readonly match: Match; readonly request: DocumentRequest }
 	| { readonly _tag: 'AwaitReload' }
 	| { readonly _tag: 'ReloadStarted'; readonly loader: string; readonly request: DocumentRequest }
-	| { readonly _tag: 'Committed'; readonly loader: string }
+	| { readonly _tag: 'Committed'; readonly loader: string; readonly redirect: DocumentRequest }
 	| { readonly _tag: 'Arrived'; readonly witness: Witness }
 	| { readonly _tag: 'Rejected'; readonly error: DriverError };
 
@@ -207,12 +209,12 @@ async function move(
 				return state;
 			case 'AwaitStart':
 				return event._tag === 'Started'
-					? { _tag: 'Matching', match: { _tag: 'History', url: state.url }, request: { _tag: 'Unseen' } }
+					? { _tag: 'Matching', match: { _tag: 'History', url: state.url }, request: UNSEEN }
 					: state;
 			case 'AwaitReload':
 				if (event._tag === 'Started') {
 					return event.mode === 'Reload' && event.url === previousUrl && event.loader !== previousLoader
-						? { _tag: 'ReloadStarted', loader: event.loader, request: { _tag: 'Unseen' } }
+						? { _tag: 'ReloadStarted', loader: event.loader, request: UNSEEN }
 						: rejected;
 				}
 				return event._tag === 'Commit' || event._tag === 'Within' ? rejected : state;
@@ -223,7 +225,9 @@ async function move(
 					case 'Within':
 						return rejected;
 					case 'Commit':
-						return event.loader === state.loader ? { _tag: 'Committed', loader: state.loader } : rejected;
+						return event.loader === state.loader
+							? { _tag: 'Committed', loader: state.loader, redirect: UNSEEN }
+							: rejected;
 					case 'Request':
 						return event.loader === state.loader
 							? { ...state, request: { _tag: 'Seen', id: event.request } }
@@ -248,7 +252,7 @@ async function move(
 					((match._tag === 'Loader' && match.id === event.loader) ||
 						(match._tag === 'History' && event.loader !== previousLoader))
 				) {
-					return { _tag: 'Committed', loader: event.loader };
+					return { _tag: 'Committed', loader: event.loader, redirect: UNSEEN };
 				}
 				return event._tag === 'Within' &&
 					match._tag !== 'Loader' &&
@@ -258,12 +262,27 @@ async function move(
 					: state;
 			}
 			case 'Committed':
-				if (event._tag === 'Ready' && event.loader === state.loader) {
-					return { _tag: 'Arrived', witness: { _tag: 'Loader', id: state.loader } };
+				switch (event._tag) {
+					case 'Ready':
+						return event.loader === state.loader ? { _tag: 'Arrived', witness: { _tag: 'Loader' } } : state;
+					// EDGE_CASE: A script on a loading document can send it on (a client redirect); the visit arrives where it commits.
+					case 'Commit':
+						return event.loader === state.loader
+							? state
+							: { _tag: 'Committed', loader: event.loader, redirect: UNSEEN };
+					case 'Request':
+						return event.loader === state.loader
+							? state
+							: { ...state, redirect: { _tag: 'Seen', id: event.request } };
+					// EDGE_CASE: A redirect stopped or turned into a download fails as ERR_ABORTED and leaves the page shown.
+					case 'Failed':
+						return isFailureOf(state.redirect, event) && event.error !== 'net::ERR_ABORTED'
+							? { _tag: 'Rejected', error: refused(event.error) }
+							: state;
+					default:
+						return state;
 				}
-				return competing(event, state.loader) ? rejected : state;
 			case 'Arrived':
-				return state.witness._tag === 'Loader' && competing(event, state.witness.id) ? rejected : state;
 			case 'Rejected':
 				return state;
 		}
@@ -274,11 +293,6 @@ async function move(
 		event: NavigationEvent
 	): event is Extract<NavigationEvent, { _tag: 'Failed' }> {
 		return event._tag === 'Failed' && request._tag === 'Seen' && request.id === event.request;
-	}
-	function competing(event: NavigationEvent, loader: string) {
-		return (
-			(event._tag === 'Started' || event._tag === 'Commit' || event._tag === 'Within') && event.loader !== loader
-		);
 	}
 	function transition(
 		event: NavigationEvent | { readonly _tag: 'Match'; readonly match: Match } | { readonly _tag: 'Replied' }
@@ -295,7 +309,7 @@ async function move(
 					? before.events.reduce<Progress>(reduce, {
 							_tag: 'Matching',
 							match: event.match,
-							request: { _tag: 'Unseen' }
+							request: UNSEEN
 						})
 					: before;
 		} else if (event._tag === 'Replied') {
@@ -375,24 +389,25 @@ async function move(
 		if (waited.value.isErr()) {
 			return Result.err(waited.value.error);
 		}
-		if (destination._tag === 'History' && current()._tag === 'Arrived') {
-			const verified = await history(tab);
-			if (verified.isErr()) {
-				return lost(verified.error);
-			}
-			if (verified.value.current.id !== destination.id) {
-				return failed(pageChangedError());
-			}
-		}
 		const final = current();
 		if (final._tag !== 'Arrived') {
 			return failed(final._tag === 'Rejected' ? final.error : pageChangedError());
 		}
+		if (destination._tag === 'History') {
+			const verified = await history(tab);
+			if (verified.isErr()) {
+				return lost(verified.error);
+			}
+			// EDGE_CASE: A document that redirects while loading replaces its entry, so the entry left behind proves the step.
+			const left = destination.direction === 'back' ? verified.value.forward : verified.value.back;
+			if (left._tag === 'Absent' || left.value.id !== destination.from) {
+				return failed(pageChangedError());
+			}
+		}
 		const { witness } = final;
 		if (
-			witness._tag === 'Loader'
-				? tab.loader() !== witness.id
-				: tab.loader() !== previousLoader || tab.publication.get().url !== witness.url
+			witness._tag === 'Within' &&
+			(tab.loader() !== previousLoader || tab.publication.get().url !== witness.url)
 		) {
 			return failed(pageChangedError());
 		}

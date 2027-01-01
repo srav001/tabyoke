@@ -32,6 +32,8 @@ type HaltEvent =
 	| { readonly _tag: 'Failed'; readonly done: Promise<Result<void, DriverError>> }
 	| { readonly _tag: 'Reset' };
 const NO_HALT: Halt = { _tag: 'None' };
+type Readiness = { readonly _tag: 'Loading' } | { readonly _tag: 'Ready'; readonly loader: string };
+const LOADING: Readiness = { _tag: 'Loading' };
 
 type Cutoff =
 	| { readonly _tag: 'Idle' | 'Stopped' }
@@ -96,6 +98,7 @@ export function createTabState(params: TabStateParams) {
 	});
 	const activity = createStateCell<Activity>(EMPTY_ACTIVITY);
 	const navigation = feed<NavigationEvent>('browser.navigation');
+	let readiness: Readiness = LOADING;
 	let halt = NO_HALT;
 	const cutoff = cutoffTimer(() => apply({ _tag: 'ExpireCutoff' }));
 	activity.subscribe((next) => next.navigation !== 'Provisional' && transitionHalt({ _tag: 'Reset' }));
@@ -178,10 +181,18 @@ export function createTabState(params: TabStateParams) {
 		if (frame.id !== mainFrame) {
 			return;
 		}
+		readiness = LOADING;
 		navigation.publish({ _tag: 'Commit', loader: frame.loaderId });
 		// EDGE_CASE: A back/forward cache restore is already loaded and sends no DOMContentLoaded.
 		if (type === 'BackForwardCacheRestore') {
-			navigation.publish({ _tag: 'Ready', loader: frame.loaderId });
+			ready(frame.loaderId);
+		}
+	}
+
+	function ready(loaderId: string) {
+		if (readiness._tag === 'Loading' || readiness.loader !== loaderId) {
+			readiness = { _tag: 'Ready', loader: loaderId };
+			navigation.publish({ _tag: 'Ready', loader: loaderId });
 		}
 	}
 
@@ -194,7 +205,14 @@ export function createTabState(params: TabStateParams) {
 
 	function lifecycle({ frameId, loaderId, name }: { frameId: string; loaderId: string; name: string }) {
 		if (frameId === mainFrame && name === 'DOMContentLoaded') {
-			navigation.publish({ _tag: 'Ready', loader: loaderId });
+			ready(loaderId);
+		}
+	}
+
+	// EDGE_CASE: Chromium sends no DOMContentLoaded for a document whose load a failed navigation interrupted.
+	function stoppedLoading({ frameId }: { readonly frameId: string }) {
+		if (frameId === mainFrame) {
+			ready(loader());
 		}
 	}
 
@@ -301,6 +319,7 @@ export function createTabState(params: TabStateParams) {
 		navigated,
 		navigatedWithin,
 		lifecycle,
+		stoppedLoading,
 		startedNavigating,
 		requested,
 		responded,

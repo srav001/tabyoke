@@ -1073,10 +1073,12 @@ document.getElementById('keys').addEventListener('keydown', (e) => { keys.push(e
 box.addEventListener('input', show);
 box.focus(); box.setSelectionRange(5, 5);</script>`;
 
-it.each(['playwright', 'cdp'] as const)('types a fill with no target at the caret (%s)', async (driver) => {
+const DRIVERS = ['playwright', 'cdp'] as const;
+
+async function openSession(driver: (typeof DRIVERS)[number], html: string) {
 	const site = await startFixtureServer((_request, response) => {
 		response.setHeader('content-type', 'text/html');
-		response.end(CARET);
+		response.end(html);
 	});
 	onTestFinished(async () => {
 		await site.close();
@@ -1100,7 +1102,8 @@ it.each(['playwright', 'cdp'] as const)('types a fill with no target at the care
 							},
 							cursorPacing: 'None'
 						},
-			defaultScreenshot: 'None'
+			defaultScreenshot: 'None',
+			scripting: 'Enabled'
 		})
 	).unwrap();
 	onTestFinished(async () => {
@@ -1109,18 +1112,698 @@ it.each(['playwright', 'cdp'] as const)('types a fill with no target at the care
 	(
 		await session.host.drive({
 			_tag: 'Activate',
-			turn: { session: 'caret', order: 1 },
+			turn: { session: 'input', order: 1 },
 			attribution: { _tag: 'Shared' }
 		})
 	).unwrap();
 	let call = 0;
+	const context = () => ({ sessionId: 'input', callId: String(++call) });
 	async function act(step: RawActInput) {
-		return (await session.act({ steps: [step] }, { sessionId: 'caret', callId: String(++call) })).unwrap();
+		return (await session.act({ steps: [step] }, context())).unwrap();
+	}
+	async function script(code: string) {
+		return JSON.stringify((await session.script({ code }, context())).unwrap());
+	}
+	async function read() {
+		const reply = (await session.read({ mode: 'text' }, context())).unwrap();
+		return reply._tag === 'Done' ? reply.output : JSON.stringify(reply);
 	}
 	await act({ action: 'navigate', url: site.url });
+	return { act, script, read };
+}
+
+it.each(DRIVERS)('types a fill with no target at the caret (%s)', async (driver) => {
+	const { act, read } = await openSession(driver, CARET);
 	await act({ action: 'fill', fields: [{ text: '!' }] });
 	await act({ action: 'click', x: 20, y: 120 });
 	await act({ action: 'fill', fields: [{ text: 'hi' }], submit: true });
-	const read = (await session.read({ mode: 'text' }, { sessionId: 'caret', callId: 'read' })).unwrap();
-	expect(read._tag === 'Done' ? read.output : read).toContain('box=hello! canvas=h,i,Enter');
+	expect(await read()).toContain('box=hello! canvas=h,i,Enter');
+});
+
+function recording(body: string) {
+	return `<output id=out style="position:fixed;right:0;top:0;pointer-events:none"></output>${body}
+<script>const log = [];
+function show() { out.textContent = 'log=' + log.join() + ' y=' + Math.round(scrollY) + ';'; }
+function record(event) { if (event.target.id) { log.push(event.type + ':' + event.target.id + (event.target.value ? '=' + event.target.value : '')); show(); } }
+for (const type of ['click', 'input', 'mouseover', 'mouseup']) addEventListener(type, record);
+addEventListener('scroll', show); show();</script>`;
+}
+
+const SCREENS = '<div style="height:1800px"></div>';
+const CHECKOUT = recording(SCREENS + '<button id=checkout>Checkout</button>');
+
+it.each(DRIVERS)('scrolls a live target below the fold into view and clicks it (%s)', async (driver) => {
+	const { script, read } = await openSession(driver, CHECKOUT);
+	await script("await browser.click({ role: 'button', name: 'Checkout' })");
+	expect(await read()).toMatch(/click:checkout y=[1-9]/);
+});
+
+it.each(DRIVERS)('clicks a ref that has been scrolled out of view (%s)', async (driver) => {
+	const { script, read } = await openSession(driver, CHECKOUT);
+	await script(`await browser.scroll({ edge: 'bottom' });
+		const { refs } = await browser.observe();
+		await browser.scroll({ edge: 'top' });
+		await browser.click(refs.find((entry) => entry.name === 'Checkout').ref);`);
+	expect(await read()).toMatch(/click:checkout y=[1-9]/);
+});
+
+it.each(DRIVERS)('prefers the on-screen match over one below the fold, without scrolling (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording('<button id=near>Save</button>' + SCREENS + '<button id=far>Save</button>')
+	);
+	await script("await browser.click({ name: 'Save' })");
+	expect(await read()).toContain('click:near y=0;');
+});
+
+it.each(DRIVERS)('refuses two off-screen matches as ambiguous, without scrolling (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(SCREENS + '<button id=a>Delete</button> <button id=b>Delete</button>')
+	);
+	expect(await script("await browser.click({ name: 'Delete' })")).toContain('Target matched 2 controls');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)('still refuses a control under a permanent overlay (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording('<button id=buy>Buy</button><div style="position:fixed;inset:0"></div>' + SCREENS)
+	);
+	expect(await script("await browser.click({ name: 'Buy' })")).toContain('Target covered or off-screen.');
+	expect(await read()).toContain('log= y=');
+});
+
+it.each(DRIVERS)('fills a field below the fold by live target and by ref (%s)', async (driver) => {
+	const page = recording(SCREENS + '<input id=email aria-label="Email">' + SCREENS);
+	const live = await openSession(driver, page);
+	await live.script("await browser.fill([{ target: { name: 'Email' }, text: 'live' }])");
+	expect(await live.read()).toMatch(/log=input:email=live y=[1-9]/);
+	const ref = await openSession(driver, page);
+	await ref.script(`await browser.scroll({ deltaY: 1600 });
+		const { refs } = await browser.observe();
+		await browser.scroll({ edge: 'top' });
+		await browser.fill([{ target: refs.find((entry) => entry.name === 'Email').ref, text: 'ref' }]);`);
+	expect(await ref.read()).toMatch(/log=input:email=ref y=[1-9]/);
+});
+
+it.each(DRIVERS)('does not scroll to click a target that is already reachable (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording('<div style="height:450px"></div><button id=low>Low</button>' + SCREENS)
+	);
+	await script(`await browser.click({ name: 'Low' });
+		const { refs } = await browser.observe();
+		await browser.click(refs.find((entry) => entry.name === 'Low').ref);`);
+	expect(await read()).toMatch(/click:low,.*click:low y=0;/);
+});
+
+it.each(DRIVERS)('scrolls a nested scroll container to its target (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<div style="height:100px;overflow:auto"><div style="height:600px"></div><button id=inner>Inner</button></div>'
+		)
+	);
+	await script("await browser.click({ role: 'button', name: 'Inner' })");
+	expect(await read()).toContain('click:inner y=0;');
+});
+
+function productCard(title: string) {
+	return `<div style="height:220px"><h2>${title}</h2><button id=${title.toLowerCase()}>Add to cart</button></div>`;
+}
+
+const PRODUCTS = recording(
+	productCard('Apple') +
+		productCard('Banana') +
+		productCard('Cherry') +
+		productCard('Date') +
+		productCard('Elder') +
+		productCard('Fig')
+);
+
+it.each(DRIVERS)('clicks the named row of an off-screen product card (%s)', async (driver) => {
+	const { script, read } = await openSession(driver, PRODUCTS);
+	const reply = await script("await browser.click({ role: 'button', name: 'Add to cart', row: 'Fig' })");
+	expect(await read(), reply).toMatch(/click:fig y=[1-9]/);
+});
+
+it.each(DRIVERS)('drags from and hovers a control below the fold (%s)', async (driver) => {
+	const page = recording(SCREENS + '<button id=handle>Handle</button>' + SCREENS);
+	const dragged = await openSession(driver, page);
+	await dragged.script("await browser.drag({ name: 'Handle' }, { x: 400, y: 20 })");
+	expect(await dragged.read()).toMatch(/log=.*mouseover:handle.* y=[1-9]/);
+	const hovered = await openSession(driver, page);
+	await hovered.script("await browser.hover({ name: 'Handle' })");
+	expect(await hovered.read()).toMatch(/log=mouseover:handle y=[1-9]/);
+});
+
+it.each(DRIVERS)('keeps a refusal after a reveal catchable (%s)', async (driver) => {
+	const { script } = await openSession(driver, CHECKOUT);
+	const reply = await script(`try { await browser.fill([{ target: { name: 'Checkout' }, text: 'x' }]); }
+		catch (error) { return 'caught: ' + error.message; }`);
+	expect(reply).toContain('caught: No text box is at the position');
+});
+
+it.each(DRIVERS)('matches a live target name by RegExp, whatever its flags (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<button id=draft>Save draft</button> <button id=save>Save</button>' +
+				SCREENS +
+				'<button id=checkout>Checkout</button>'
+		)
+	);
+	expect(await script('await browser.click({ name: /^save/gi })')).toContain('Target matched 2 controls');
+	await script("await browser.click({ role: 'button', name: /check ?out/i })");
+	expect(await read()).toMatch(/click:checkout y=[1-9]/);
+});
+
+const SR_ONLY =
+	"<span style='position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap'>Remove </span>";
+
+it.each(DRIVERS)('names screen-reader-only text the same on and off screen (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(`<button id=near>${SR_ONLY}Item</button>` + SCREENS + `<button id=far>${SR_ONLY}Other</button>`)
+	);
+	await script(`await browser.click({ name: 'Item' });
+		await browser.click({ name: 'Other' });
+		await browser.scroll({ edge: 'bottom' });
+		const { refs } = await browser.observe();
+		await browser.scroll({ edge: 'top' });
+		await browser.click(refs.find((entry) => entry.name === 'Other').ref);`);
+	expect(await read()).toMatch(/click:near,.*click:far,.*click:far y=[1-9]/);
+});
+
+it.each(DRIVERS)('scrolls a control cut by the fold into view (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			"<button id=cut style='position:absolute;top:calc(100vh - 30px);height:80px'>Continue</button>" + SCREENS
+		)
+	);
+	await script("await browser.click({ name: 'Continue' })");
+	expect(await read()).toMatch(/click:cut y=[1-9]/);
+});
+
+it.each(DRIVERS)('keeps a refused fill catchable after scrolling its field into view (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(SCREENS + '<select id=country aria-label="Country"><option>Norway</option></select>')
+	);
+	const reply = await script(`try { await browser.fill([{ target: { name: 'Country' }, text: 'Mars' }]); }
+		catch (error) { return 'caught: ' + error.message; }`);
+	expect(reply).toContain('caught: ');
+	expect(await read()).toMatch(/y=[1-9]/);
+});
+
+it.each(DRIVERS)('ignores a copy hidden in a collapsed drawer (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<div style="max-height:0;overflow:hidden"><button id=drawer>Checkout</button></div>' +
+				SCREENS +
+				'<button id=checkout>Checkout</button>'
+		)
+	);
+	await script("await browser.click({ name: 'Checkout' })");
+	expect(await read()).toMatch(/click:checkout y=[1-9]/);
+});
+
+it.each(DRIVERS)(
+	'ignores copies in a collapsed scroll panel and in a collapsed drawer around a scroller (%s)',
+	async (driver) => {
+		const { script, read } = await openSession(
+			driver,
+			recording(
+				'<div style="max-height:0;overflow-y:auto"><button id=panel>Checkout</button></div>' +
+					'<div style="max-height:0;overflow:hidden"><div style="height:200px;overflow-y:auto"><button id=list>Checkout</button></div></div>' +
+					'<div style="max-height:0;overflow-x:hidden"><button id=row>Checkout</button></div>' +
+					SCREENS +
+					'<button id=checkout>Checkout</button>'
+			)
+		);
+		await script("await browser.click({ name: 'Checkout' })");
+		expect(await read()).toMatch(/click:checkout y=[1-9]/);
+	}
+);
+
+it.each(DRIVERS)('names a label cut by overflow-x the same on and off screen (%s)', async (driver) => {
+	const { script } = await openSession(
+		driver,
+		recording(
+			'<button style="width:60px;overflow-x:hidden;white-space:nowrap;text-overflow:ellipsis">Save changes and continue</button>'
+		)
+	);
+	const reply = await script(`try { await browser.click({ name: 'Save changes and continue' }); return 'clicked'; }
+		catch (error) { return 'caught: ' + error.message; }`);
+	expect(reply).toContain('caught: No matching control');
+});
+
+it.each(DRIVERS)('matches a row whose title is cut by the top edge (%s)', async (driver) => {
+	const card = (title: string) =>
+		`<div><h2 style="margin:0;height:40px">${title}</h2><button id=${title.toLowerCase()}>Add to cart</button></div>`;
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<div style="height:1000px"></div>' +
+				card('Fig') +
+				card('Kiwi') +
+				SCREENS +
+				'<script>scrollTo(0, 1030)</script>'
+		)
+	);
+	await script("await browser.click({ role: 'button', name: 'Add to cart', row: 'Fig' })");
+	expect(await read()).toMatch(/click:fig y=1030;/);
+});
+
+function refusal(target: string) {
+	return `try { await browser.click(${target}); return 'clicked'; }
+		catch (error) { return 'caught: ' + error.message; }`;
+}
+
+const POINTER_JOB =
+	'<style>.c::before{content:"\\25BE"}</style>' +
+	'<nav aria-label="Topbar"><ul><li><span id=job style="cursor:pointer">Job <i class=c></i></span></li></ul></nav>';
+
+it.each(DRIVERS)('clicks pointer-cursor text when no control has the name (%s)', async (driver) => {
+	const { script, read } = await openSession(driver, recording(POINTER_JOB));
+	const reply = await script(`await browser.click({ name: 'Job' });
+		await browser.click({ role: 'link', name: 'Job' });
+		await browser.click({ role: 'button', name: 'Job' });`);
+	expect(await read(), reply).toMatch(/(click:job.*){3}y=0;/);
+});
+
+it.each(DRIVERS)('hovers pointer-cursor text when no control has the name (%s)', async (driver) => {
+	const { script, read } = await openSession(driver, recording(POINTER_JOB));
+	const reply = await script("await browser.hover({ name: 'Job' })");
+	expect(await read(), reply).toContain('log=mouseover:job y=0;');
+});
+
+it.each(DRIVERS)('prefers a control over pointer-cursor text of the same name (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording('<span id=span style="cursor:pointer">Job</span><button id=btn>Job</button>')
+	);
+	const reply = await script("await browser.click({ name: 'Job' })");
+	expect(await read(), reply).toContain('click:btn y=0;');
+});
+
+it.each(DRIVERS)('refuses text without a pointer cursor (%s)', async (driver) => {
+	const { script, read } = await openSession(driver, recording('<span id=plain>Job</span>'));
+	expect(await script(refusal("{ name: 'Job' }"))).toContain('caught: No matching control');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)('does not fall back to pointer-cursor text for a non-action role (%s)', async (driver) => {
+	const { script, read } = await openSession(driver, recording(POINTER_JOB));
+	expect(await script(refusal("{ role: 'textbox', name: 'Job' }"))).toContain('caught: No matching control');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)('scrolls pointer-cursor text below the fold into view and clicks it (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(SCREENS + '<span id=far style="cursor:pointer">Far away</span>')
+	);
+	const reply = await script("await browser.click({ name: 'Far away' })");
+	expect(await read(), reply).toMatch(/click:far y=[1-9]/);
+});
+
+it.each(DRIVERS)('does not match a control by the pointer-cursor text inside it (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording('<button id=b aria-label="Open jobs"><span style="cursor:pointer">Job</span></button>')
+	);
+	expect(await script(refusal("{ name: 'Job' }"))).toContain('caught: No matching control');
+	expect(await read()).toContain('log= y=0;');
+});
+
+const IMAGE = `<img width=40 height=40 src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='40'/%3E"`;
+
+// EDGE_CASE: A click lands on the link's child, which has no id for `recording` to log.
+const LOG_LINK = 'onclick="event.preventDefault(); record({ type: event.type, target: this })"';
+const LOGGED_LINK = `href="#" role="button" ${LOG_LINK}`;
+
+function linkedCard(title: string, description: string, alt = title) {
+	const id = title.toLowerCase();
+	const link = `${LOGGED_LINK} aria-label="View details for ${title}"`;
+	return `<div class=card>
+		<div><a ${link} id=${id}-img>${IMAGE} alt="${alt}"></a></div>
+		<div><a ${link} id=${id}-title><div>${title}</div></a><div>${description}</div><button id=${id}-add>Add to cart</button></div>
+	</div>`;
+}
+
+const LINKED_CARDS = recording(linkedCard('Fig', 'Sweet fruit') + linkedCard('Kiwi', 'Green fruit'));
+
+it.each(DRIVERS)('picks the text link over a redundant image link (%s)', async (driver) => {
+	const { script, read } = await openSession(driver, LINKED_CARDS);
+	const reply = await script("await browser.click({ name: 'View details for Fig' })");
+	expect(await read(), reply).toContain('click:fig-title y=0;');
+});
+
+it.each(DRIVERS)('matches a row named by the text inside a redundant link (%s)', async (driver) => {
+	const { script, read } = await openSession(driver, LINKED_CARDS);
+	const reply = await script("await browser.click({ role: 'button', name: 'View details for Fig', row: 'Fig' })");
+	expect(await read(), reply).toContain('click:fig-title y=0;');
+});
+
+it.each(DRIVERS)('picks the text link in the card a row names (%s)', async (driver) => {
+	const { script, read } = await openSession(driver, LINKED_CARDS);
+	const reply = await script(
+		"await browser.click({ role: 'button', name: 'View details for Kiwi', row: 'Green fruit' })"
+	);
+	expect(await read(), reply).toContain('click:kiwi-title y=0;');
+});
+
+it.each(DRIVERS)('keeps two text buttons of one name ambiguous (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<section><h2>Photo</h2><button id=photo>Delete</button></section>' +
+				'<section><h2>Account</h2><button id=account>Delete</button></section>'
+		)
+	);
+	expect(await script(refusal("{ name: 'Delete' }"))).toContain('caught: Target matched 2 controls');
+	expect(await read()).toContain('log= y=0;');
+	const reply = await script("await browser.click({ name: 'Delete', row: 'Account' })");
+	expect(await read(), reply).toContain('click:account y=0;');
+});
+
+it.each(DRIVERS)('refuses a row that names only the whole list (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<div><h2>Recommended</h2><div><p>Fig</p><button id=fig>Add to cart</button></div>' +
+				'<div><p>Kiwi</p><button id=kiwi>Add to cart</button></div></div>'
+		)
+	);
+	expect(await script(refusal("{ name: 'Add to cart', row: 'Recommended' }"))).toContain(
+		'caught: No matching control'
+	);
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)('keeps two image-only links of one name ambiguous (%s)', async (driver) => {
+	const card = (id: string) =>
+		`<div class=card><a ${LOGGED_LINK} aria-label="Open" id=${id}>${IMAGE} alt=""></a></div>`;
+	const { script, read } = await openSession(driver, recording(card('first') + card('second')));
+	expect(await script(refusal("{ name: 'Open' }"))).toContain('caught: Target matched 2 controls');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)(
+	'keeps a toolbar icon and a text button of one name in other regions ambiguous (%s)',
+	async (driver) => {
+		const { script, read } = await openSession(
+			driver,
+			recording(
+				`<header><div><button id=bulk aria-label="Delete">${IMAGE} alt=""></button></div></header>` +
+					'<div><article><h2>Note</h2><p>Body</p><button id=one>Delete</button></article></div>'
+			)
+		);
+		expect(await script(refusal("{ name: 'Delete' }"))).toContain('caught: Target matched 2 controls');
+		expect(await read()).toContain('log= y=0;');
+	}
+);
+
+it.each(DRIVERS)('refuses a row named only by text outside every card (%s)', async (driver) => {
+	const card = (name: string) => `<div><p>${name}</p><button id=${name.toLowerCase()}>Add to cart</button></div>`;
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<p>Banana is sold out</p>' +
+				`<section>${card('Fig')}</section><section>${card('Kiwi')}${card('Date')}</section>`
+		)
+	);
+	expect(await script(refusal("{ name: 'Add to cart', row: 'Banana' }"))).toContain('caught: No matching control');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)(
+	'refuses a row naming a card without that button, whatever is off screen or disabled (%s)',
+	async (driver) => {
+		const { script, read } = await openSession(
+			driver,
+			recording(
+				'<div><div><p>Fig</p><button id=fig>Add to cart</button></div>' +
+					'<div><p>Kiwi</p><button id=kiwi disabled>Add to cart</button></div>' +
+					`<div>${SCREENS}<p>Date</p><button id=date>Add to cart</button></div>` +
+					'<div><p>Banana</p><button id=banana-remove>Remove</button></div></div>'
+			)
+		);
+		expect(await script(refusal("{ name: 'Add to cart', row: 'Banana' }"))).toContain(
+			'caught: No matching control'
+		);
+		expect(await read()).toContain('log= y=0;');
+	}
+);
+
+const MENU = recording(
+	'<div id=menu style="cursor:pointer;display:inline-block;padding:0" onclick="record({ type: event.type, target: this })" onmouseover="record({ type: event.type, target: this })">Settings<i style="display:inline-block;width:200px;height:16px"></i></div>'
+);
+
+it.each(DRIVERS)('clicks clickable text when its midpoint lands on a child (%s)', async (driver) => {
+	const { script, read } = await openSession(driver, MENU);
+	const reply = await script("await browser.click({ name: 'Settings' })");
+	expect(await read(), reply).toMatch(/click:menu y=0;/);
+});
+
+it.each(DRIVERS)('hovers clickable text when its midpoint lands on a child (%s)', async (driver) => {
+	const { script, read } = await openSession(driver, MENU);
+	const reply = await script("await browser.hover({ name: 'Settings' })");
+	expect(await read(), reply).toMatch(/log=mouseover:menu y=0;/);
+});
+
+it.each(DRIVERS)('matches nested clickable text once (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			// EDGE_CASE: A click on the span's own text is already logged by `recording`.
+			'<span id=job style="cursor:pointer" onclick="if (event.target !== this) record({ type: event.type, target: this })">Job Titles and pay grades <b>Titles</b></span>'
+		)
+	);
+	const reply = await script('await browser.click({ name: /Titles/ })');
+	expect((await read()).match(/click:job/g), reply).toHaveLength(1);
+});
+
+it.each(DRIVERS)('keeps an icon button and a text button of one name in plain divs ambiguous (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			`<div><button id=icon aria-label="Delete">${IMAGE} alt=""></button></div>` +
+				'<div><p>Note</p><button id=text>Delete</button></div>'
+		)
+	);
+	expect(await script(refusal("{ name: 'Delete' }"))).toContain('caught: Target matched 2 controls');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)('keeps image and text links to different places in one card ambiguous (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			`<div class=card><a href="#gallery" ${LOG_LINK} aria-label="Fig" id=fig-img>${IMAGE} alt=""></a>` +
+				`<a href="#fig" ${LOG_LINK} id=fig-link>Fig</a></div>`
+		)
+	);
+	expect(await script(refusal("{ name: 'Fig' }"))).toContain('caught: Target matched 2 controls');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)('picks the text link when the redundant image has empty alt (%s)', async (driver) => {
+	const page = recording(linkedCard('Fig', 'Sweet fruit', '') + linkedCard('Kiwi', 'Green fruit', ''));
+	for (const target of [
+		"{ name: 'View details for Fig' }",
+		"{ role: 'button', name: 'View details for Fig', row: 'Fig' }"
+	]) {
+		const { script, read } = await openSession(driver, page);
+		const reply = await script(`await browser.click(${target})`);
+		expect(await read(), reply).toContain('click:fig-title y=0;');
+	}
+});
+
+it.each(DRIVERS)('finds the card a row names with a RegExp name (%s)', async (driver) => {
+	const { script, read } = await openSession(driver, LINKED_CARDS);
+	const reply = await script("await browser.click({ role: 'button', name: /View details/, row: 'Kiwi' })");
+	expect(await read(), reply).toContain('click:kiwi-title y=0;');
+});
+
+it.each(DRIVERS)('refuses a control label with the wrong role (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording('<label for=r style="cursor:pointer">Remember me</label><input id=r type=checkbox>')
+	);
+	expect(await script(refusal("{ role: 'button', name: 'Remember me' }"))).toContain('caught: No matching control');
+	// EDGE_CASE: A toggled checkbox would log its click and input.
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)('refuses static text inside a clickable backdrop (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<div id=backdrop style="position:fixed;inset:0;cursor:pointer" onclick="record({ type: event.type, target: this })">' +
+				'<div role=dialog aria-modal=true style="background:white;margin:40px;padding:20px">' +
+				'<h2>Delete file?</h2><p>Confirm</p><button id=cancel>Cancel</button></div></div>'
+		)
+	);
+	expect(await script(refusal("{ name: 'Confirm' }"))).toContain('caught: No matching control');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)('refuses static text in a plain modal on a clickable backdrop (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<div id=backdrop style="position:fixed;inset:0;cursor:pointer" onclick="record({ type: event.type, target: this })">' +
+				'<div style="background:white;margin:40px;padding:20px"><h2>Delete file?</h2><p>Confirm</p><button>Cancel</button></div></div>'
+		)
+	);
+	expect(await script(refusal("{ name: 'Confirm' }"))).toContain('caught: No matching control');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)('refuses a clickable backdrop around a dialog without aria-modal (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<div id=backdrop style="position:fixed;inset:0;cursor:pointer" onclick="record({ type: event.type, target: this })">' +
+				'<div role=dialog style="background:white;margin:40px;padding:20px">' +
+				'<h2>Delete file?</h2><p>Confirm</p><button id=cancel>Cancel</button></div></div>'
+		)
+	);
+	expect(await script(refusal('{ name: /Confirm/ }'))).toContain('caught: No matching control');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)(
+	'refuses a clickable wrapper around a checkbox and its label with the wrong role (%s)',
+	async (driver) => {
+		const { script, read } = await openSession(
+			driver,
+			recording(
+				'<div style="cursor:pointer;padding:4px"><input id=r type=checkbox><label for=r>Remember me</label></div>'
+			)
+		);
+		expect(await script(refusal("{ role: 'button', name: 'Remember me' }"))).toContain(
+			'caught: No matching control'
+		);
+		expect(await read()).toContain('log= y=0;');
+	}
+);
+
+it.each(DRIVERS)('refuses a clickable list for one item of it (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<ul style="cursor:pointer" onclick="record({ type: event.type, target: event.target })">' +
+				'<li id=titles>Job Titles</li><li id=grades>Pay Grades</li><li id=status>Employment Status <button>Edit</button></li></ul>' +
+				'<div role=list style="cursor:pointer" onclick="record({ type: event.type, target: event.target })">' +
+				'<div role=listitem id=places>Locations</div><div role=listitem id=units>Structure <button>Edit</button></div></div>'
+		)
+	);
+	expect(await script(refusal('{ name: /Job Titles/ }'))).toContain('caught: No matching control');
+	expect(await script(refusal('{ name: /Locations/ }'))).toContain('caught: No matching control');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)('refuses clickable text in a closed menu (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording('<ul style="display:none"><li><span id=hidden style="cursor:pointer">Job Titles</span></li></ul>')
+	);
+	expect(await script(refusal("{ name: 'Job Titles' }"))).toContain('caught: No matching control');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)('refuses a clickable table header for one column (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<table><thead style="cursor:pointer">' +
+				'<tr><th id=name>Name</th><th id=price>Price</th></tr></thead><tbody><tr><td>Fig</td><td>3</td></tr></tbody></table>'
+		)
+	);
+	expect(await script(refusal('{ name: /Name/ }'))).toContain('caught: No matching control');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)('refuses a clickable backdrop around an alert dialog (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<div id=backdrop style="position:fixed;inset:0;cursor:pointer" onclick="record({ type: event.type, target: this })">' +
+				'<div role=alertdialog style="background:white;margin:40px;padding:20px">' +
+				'<h2>Session expired</h2><p>Sign in again</p></div></div>'
+		)
+	);
+	expect(await script(refusal('{ name: /Sign in again/ }'))).toContain('caught: No matching control');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)('clicks the part of a clickable row that holds no controls (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(
+			'<div role=row id=person style="cursor:pointer;display:flex;gap:20px" onclick="record({ type: \'open\', target: this })">' +
+				'<div role=cell><label><input type=checkbox></label></div><div role=cell><span>Peter Anderson</span></div>' +
+				'<div role=cell><button>Edit</button></div></div>' +
+				'<table><tr id=line style="cursor:pointer" onclick="record({ type: \'open\', target: this })">' +
+				'<td><input type=checkbox></td><td>Linda Jane</td><td><button>Delete</button></td></tr></table>'
+		)
+	);
+	const reply = await script(
+		"await browser.click({ name: /Peter Anderson/ }); await browser.click({ name: 'Linda Jane' })"
+	);
+	expect(await read(), reply).toContain('log=open:person,open:line y=0;');
+});
+
+it.each(DRIVERS)('reports boxless clickable text as not found (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording('<span id=contents style="display:contents;cursor:pointer">Reports</span>')
+	);
+	expect(await script(refusal("{ name: 'Reports' }"))).toContain('caught: No matching control');
+	expect(await read()).toContain('log= y=0;');
+});
+
+it.each(DRIVERS)(
+	'clicks visible clickable link text beside a hidden link copy in the same header (%s)',
+	async (driver) => {
+		const { script, read } = await openSession(
+			driver,
+			recording(
+				'<header><div style="display:none"><a id=mobile href="#job">Job</a></div>' +
+					'<div><input type=hidden name=csrf value=1><a id=job style="cursor:pointer">Job</a></div></header>'
+			)
+		);
+		const reply = await script("await browser.click({ name: 'Job' })");
+		const page = await read();
+		expect(page, reply).toContain('click:job y=0;');
+		expect(page).not.toContain('mobile');
+	}
+);
+
+it.each(DRIVERS)('clicks visible clickable text beside a hidden control copy (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording('<div style="display:none"><a id=mobile href="#job">Job</a></div>' + POINTER_JOB)
+	);
+	const reply = await script("await browser.click({ name: 'Job' })");
+	const page = await read();
+	expect(page, reply).toContain('click:job y=0;');
+	expect(page).not.toContain('mobile');
+});
+
+it.each(DRIVERS)('keeps two cards a row names ambiguous when one names it only in its title (%s)', async (driver) => {
+	const { script, read } = await openSession(
+		driver,
+		recording(linkedCard('Fig', 'Pairs well with kiwi') + linkedCard('Kiwi', 'Green fruit'))
+	);
+	expect(await script(refusal("{ role: 'button', name: /View details/, row: 'Kiwi' }"))).toContain(
+		'caught: Target matched 2 controls'
+	);
+	expect(await read()).toContain('log= y=0;');
 });

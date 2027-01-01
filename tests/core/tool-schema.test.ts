@@ -25,7 +25,7 @@ import {
 	TEXT_ERROR,
 	UNOPENED_ERROR
 } from '../../src/core/tool-schema.ts';
-import { asReferenceText, base, contract, driverConfig, goldenPolicies, launch } from '../fixtures/policy.ts';
+import { base, contract, driverConfig, goldenPolicies, launch } from '../fixtures/policy.ts';
 
 const persistent = {
 	_tag: 'Absent',
@@ -52,18 +52,18 @@ function canonical(value: JsonValue): JsonValue {
 }
 
 const GOLDENS = [
-	'61bac0d434789302e5826a7d6ee9d1e67e543664a27c34301f8ee187c216e692',
-	'b252b9e78bbfffa3bc94cfb4e86a0567dafacf45c35a760922ed33d347fbeba1',
-	'3918dad87b172796e86d3142cc78eef3b6d773161063d5073e13b6316a12235d',
-	'8421540778fd1b2a9ae421c38135bda14c3e20a9bac0282875b23cf1d91202a1',
-	'892dc766408f9ca873e31507e62ff830dcfc667ee00ceda7448f322140a956bb',
-	'6848a6f5715095db6beee2ba7f3e8cd39941288a3f9647daa9522b1937d8e396',
-	'842fc271c97955dcc2e04c10e64c8248574d7923e67b8ff7dcc9dcabb9db7734',
-	'7c8f638cfe61865e532f194609bb870b486046bc3590db30abb56ed7c9441772',
-	'7b1a6358acdac8eab02f6493dc42bd996cca0afd65fd1241ba88bfbafb1d2105',
-	'd094dee3fec8d751b073f327e6b10660ec29ce1da74c28a3c0eb236ce90e7253',
-	'3b7aa1670bc5e4dd87edc08909ecb2ab5e97b6714b59f1252db96d624c1cfe9d',
-	'd29e1ecc189c0a3a5f03e867ae14226dcd12bffae337583df1a6dd95675736b5'
+	'c2893ede0adb0bd76e359ce4d6b953f8560ffb7ab71b7baeac847f897cef3570',
+	'8b15575125ecae0b21dbc113f9d1b96448831c87e0eeed11b3c671c65813b74a',
+	'01ee9403ce062e6d23d23346d9c93c1137a04b0552200fdeb3f476a9ee0f1a24',
+	'3b3915ee0447c2c8fb0ae09c8f7df0eea8ca57c9bc5e830ffaa2ddeab1f38319',
+	'ae216a2dd5c95c8a610a2f67eb20a87363169f3d1bf9b3f877022dd1c3349893',
+	'b9265435188949b890bf488db3500ed7bf75b3fa2ce5ccef1c5f9e9d7e707ca7',
+	'd3036367430a66bc92a3baa960509aeb8a48aa3238ba09d613fbc152256fe702',
+	'40ad7db1cac62814d02983fc9674b45a2690788bd507c5936b9d6cd3bf4792a2',
+	'dba15d9699040a1b2d48d449e7cd100478147c631cff01951818282d2b1f2176',
+	'dc5e9da3c8e5005bd56dc87d7a8c2de1d0aced78a9f5d03f41496fe0043e37f1',
+	'36fc955d25c89f15ffc3c396f75c5db68d0028a15191766d1070d16c1b4b7902',
+	'e887d5fbb944e0775d812018b7ee57f5a10e4baa0b1ee7acf8153544e5f320cd'
 ];
 
 test('drag uses the reference harness coordinate errors for malformed start and end points', () => {
@@ -89,7 +89,7 @@ test('drag uses the reference harness coordinate errors for malformed start and 
 	}
 });
 
-test('schema-golden-reference-parity', () => {
+test('schema-golden', () => {
 	const hashes: string[] = [];
 	for (const policy of goldenPolicies()) {
 		const plan = resolveToolPlan(policy);
@@ -98,9 +98,10 @@ test('schema-golden-reference-parity', () => {
 			description,
 			parameters: { type, properties, required }
 		}));
+		expect(JSON.stringify(projections)).not.toMatch(/\bcw\b/i);
 		hashes.push(
 			createHash('sha256')
-				.update(asReferenceText(JSON.stringify(canonical(projections))))
+				.update(JSON.stringify(canonical(projections)))
 				.digest('hex')
 		);
 		const actEnum = plan.tools.find((tool) => tool.name === act)?.parameters.properties.screenshot;
@@ -126,7 +127,7 @@ test('schema-array-and-planning-key-order-match-reference', () => {
 
 test('schema-script-guide-is-the-instructions-note', () => {
 	const normal = resolveToolPlan(normalizePolicy(base).unwrap());
-	expect(normal.scriptGuide).toMatch(/^\*\*`browser_script`\*\*: prefer /);
+	expect(normal.scriptGuide).toMatch(/^\*\*`browser_script`\*\*: async JS with real `browser\.\*` calls/);
 	expect(normal.instructions).toContain(`\n- ${normal.scriptGuide}`);
 	const withheld = resolveToolPlan(normalizePolicy({ ...base, scripting: 'Withheld' }).unwrap());
 	expect(withheld.instructions).not.toContain('browser_script');
@@ -363,6 +364,12 @@ test('schema-narrowed-branches-refuse-before-decoding-malformed-input', () => {
 		steps: [{ command: { _tag: 'ActScrollEdge' } }]
 	});
 	expect(plan.decode(read, { mode: 'observe', clip: false }).isErr()).toBe(true);
+	expect(plan.tools.find((tool) => tool.name === act)?.description).not.toMatch(/fill|browser_script/);
+	expect(plan.tools.find((tool) => tool.name === script)?.description).toContain(
+		'Default for several reads and checks'
+	);
+	expect(plan.instructions).not.toContain('Targets:');
+	expect(plan.instructions).not.toContain('Minimize turns:** Batch all steps for the current screen in one call (');
 	expect(plan.decode(read, { mode: 'not_a_mode' }).unwrap()).toMatchObject({
 		_tag: 'InvalidArguments',
 		of: 'UnknownAction'

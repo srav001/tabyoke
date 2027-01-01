@@ -14,11 +14,13 @@ import type {
 	BrowserDriver,
 	DocumentDriver,
 	DriverBindingState,
+	EvaluatorOp,
 	ReplacementSupport,
 	WriteTarget
 } from '../../src/core/driver.ts';
 import { PageChangedError } from '../../src/core/errors.ts';
 import type { TextProjector } from '../../src/core/format.ts';
+import type { PageFunctionResult } from '../../src/core/page-functions.ts';
 import type { AdaptiveObservation, PageController, PhysicalPrompt } from '../../src/core/page.ts';
 import { createJournalPublisher, createPrivacyVault, createTextProjector } from '../../src/core/privacy.ts';
 import type { JournalPublisher, PrivacyVault } from '../../src/core/privacy.ts';
@@ -156,6 +158,15 @@ export function fixturePolicy(overrides: Partial<ResolvedSessionPolicy> = {}): R
 	};
 }
 
+// EDGE_CASE: A ref step reveals its target first; every fixture target counts as on screen.
+const evaluateInPlace: PageController['evaluate'] = async function evaluate<K extends EvaluatorOp>(
+	_document: DocumentIdentity,
+	op: K
+) {
+	// SAFETY: Only revealRef is answered, and InPlace is one of its results.
+	return op === 'revealRef' ? Result.ok({ _tag: 'InPlace' } as PageFunctionResult<K>) : unexpected();
+};
+
 export function fixturePage(overrides: Partial<PageController>): PageController {
 	const prepareMutation = overrides.prepareMutation ?? unexpected;
 	return {
@@ -181,7 +192,7 @@ export function fixturePage(overrides: Partial<PageController>): PageController 
 			return Result.ok(NAVIGATION_SETTLE_POLICY);
 		},
 		settleSlot: unexpected,
-		evaluate: unexpected,
+		evaluate: evaluateInPlace,
 		navigate: unexpected,
 		replaceTab: unexpected,
 		restoreSite: unexpected,

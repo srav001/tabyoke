@@ -384,6 +384,62 @@ test('a Launch connection source runs a read and an act on real Chromium and lea
 	expect(left).toEqual([]);
 });
 
+test('navigate settles on the page a document sends the visit to, during or just after its load', async function () {
+	const pages: Record<string, string> = {
+		'/hop': '<script>location.replace("/end")</script>',
+		'/ready': '<script>addEventListener("DOMContentLoaded", () => location.replace("/end"))</script>',
+		'/late':
+			'<script>addEventListener("DOMContentLoaded", () => setTimeout(() => location.assign("/end"), 50))</script>',
+		'/end': '<title>End</title><p>Arrived</p>'
+	};
+	const server = createServer((request, response) => {
+		response.setHeader('content-type', 'text/html');
+		response.end(pages[request.url ?? '/'] ?? '<title>Start</title>');
+	});
+	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+	onTestFinished(() => {
+		server.closeAllConnections();
+		server.close();
+	});
+	const address = server.address();
+	if (address === null || isString(address)) {
+		throw new Error('Expected a TCP listener.');
+	}
+	const session = await open({
+		scripting: 'Enabled',
+		source: {
+			_tag: 'Connection',
+			config: {
+				_tag: 'Launch',
+				executablePath: HEADLESS_SHELL,
+				args: ['--user-data-dir={profileDir}'],
+				initialDisplay: 'Headless',
+				headless: { flag: '--headless', args: [] },
+				profile: { _tag: 'Temporary' },
+				startupTimeoutMs: 20_000,
+				viewport: { width: 800, height: 600 }
+			}
+		}
+	});
+	const origin = `http://127.0.0.1:${address.port}`;
+	for (const path of ['/hop', '/ready', '/late']) {
+		const acted = (
+			await session.act({ steps: [{ action: 'navigate', url: origin + path }] }, { sessionId: 'agent' })
+		).unwrap();
+		expect(acted.output).toContain('Page state: /end');
+		const scripted = (
+			await session.script(
+				{ code: `return await browser.navigate(${JSON.stringify(origin + path)});` },
+				{ sessionId: 'agent' }
+			)
+		).unwrap();
+		expect(scripted.output).toMatch(/^Script ok/);
+		expect(scripted.output).toContain(`"url": "${origin}/end"`);
+		expect(scripted.output).toContain('Page state: /end');
+	}
+	(await session.close()).unwrap();
+});
+
 test('policy-configured-vs-live and accounting: same plan, live refusal, shared caller, no privileged step charge', async function () {
 	const allowed = vi.fn(async () => Result.ok([tab]));
 	const live = fakeDriver({ tabs: { _tag: 'Available', operations: { list: allowed } } });

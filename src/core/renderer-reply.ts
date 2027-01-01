@@ -144,6 +144,7 @@ const RENDERER_VERDICT = {
 		isRecord(raw) &&
 		(raw._tag === 'BlockedBeforeInput' || (isString(raw.role) && isString(raw.tag))),
 	scrollTarget: checkFields({ _tag: oneOf('Scrolled', 'Unavailable') }),
+	revealRef: checkFields({ _tag: oneOf('Revealed', 'InPlace') }),
 	readRegion: checkFields({ text: isString, truncated: isBoolean, found: isBoolean }),
 	findInPage: checkFields({
 		count: isFiniteNumber,

@@ -308,8 +308,21 @@ function makeHandler(originLabel) {
 			return;
 		}
 		if (p === '/slow-nav-dest') {
-			await sleep(3600);
-			sendHtml(res, html('Slow Destination Arrived', '<p>SLOW_NAV_OK_3600</p>'));
+			await sleep(7000);
+			sendHtml(
+				res,
+				html(
+					'Slow Destination Arrived',
+					'',
+					'fetch("/slow-nav-data").then((r) => r.text()).then((t) => { document.getElementById("out").textContent = t; });'
+				)
+			);
+			return;
+		}
+		if (p === '/slow-nav-data') {
+			await sleep(800);
+			res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+			res.end('SLOW_NAV_OK_7000');
 			return;
 		}
 		if (p === '/stream-6s') {

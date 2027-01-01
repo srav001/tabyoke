@@ -7,9 +7,11 @@ import type {
 	PageFacts,
 	ReadRegionResult,
 	RefCandidate,
+	NameQuery,
 	RefQuery,
 	RefResolveMode,
 	ResolveRefResult,
+	RevealRefResult,
 	ScrollTargetResult
 } from './browser-wire.ts';
 
@@ -71,6 +73,9 @@ export function makeBrowserDom() {
 	}
 	function isButton(node: DomCandidate): node is HTMLButtonElement {
 		return isHtmlElement(node) && node.localName === 'button';
+	}
+	function isAnchor(node: DomCandidate): node is HTMLAnchorElement {
+		return isHtmlElement(node) && node.localName === 'a';
 	}
 	function isImage(node: DomCandidate): node is HTMLImageElement {
 		return isHtmlElement(node) && node.localName === 'img';
@@ -222,13 +227,15 @@ export function makeBrowserDom() {
 			inTopTree(el) && el.checkVisibility(visibility) && toTopRect(el, el.getBoundingClientRect(), 'Raw') !== null
 		);
 	}
+	type AxisClip = 'Open' | 'Clip' | 'Scroll';
+	type ClipSpan = { start: number; end: number; mode: 'Contain' | 'Intersect' };
 	type ClipState =
 		| { readonly _tag: 'Blocked' }
 		| { readonly _tag: 'Open' }
 		| {
 				readonly _tag: 'Box';
-				readonly clipX: boolean;
-				readonly clipY: boolean;
+				readonly x: AxisClip;
+				readonly y: AxisClip;
 				readonly left: number;
 				readonly top: number;
 				readonly right: number;
@@ -316,6 +323,9 @@ export function makeBrowserDom() {
 		}
 		return mirrored;
 	}
+	function axisClip(overflow: string): AxisClip {
+		return overflow === 'visible' ? 'Open' : overflow === 'hidden' || overflow === 'clip' ? 'Clip' : 'Scroll';
+	}
 	function clipOf(el: Element, cache?: Map<Element, ClipState>): ClipState {
 		const known = cache?.get(el);
 		if (known) return known;
@@ -330,20 +340,12 @@ export function makeBrowserDom() {
 			state = { _tag: 'Open' };
 		else {
 			const box = el.getBoundingClientRect();
-			const clipX = style.overflowX !== 'visible';
-			const clipY = style.overflowY !== 'visible';
+			const x = axisClip(style.overflowX);
+			const y = axisClip(style.overflowY);
 			// EDGE_CASE: Unlike the reference harness, clip edges follow CSS zoom and transforms; unclipped axes are never compared.
-			const [left, right] = clipX ? overflowBounds(el, style, 'X', box.left, box.right) : [box.left, box.right];
-			const [top, bottom] = clipY ? overflowBounds(el, style, 'Y', box.top, box.bottom) : [box.top, box.bottom];
-			state = {
-				_tag: 'Box',
-				clipX,
-				clipY,
-				left,
-				top,
-				right,
-				bottom
-			};
+			const [left, right] = x !== 'Open' ? overflowBounds(el, style, 'X', box.left, box.right) : [box.left, box.right];
+			const [top, bottom] = y !== 'Open' ? overflowBounds(el, style, 'Y', box.top, box.bottom) : [box.top, box.bottom];
+			state = { _tag: 'Box', x, y, left, top, right, bottom };
 		}
 		cache?.set(el, state);
 		return state;
@@ -352,30 +354,30 @@ export function makeBrowserDom() {
 		el: Element,
 		rawRect: DOMRect,
 		mode: 'Contain' | 'Intersect',
-		cache?: Map<Element, ClipState>
+		cache?: Map<Element, ClipState>,
+		bounds: 'Viewport' | 'Dom' = 'Viewport'
 	): boolean {
 		if (rawRect.width <= 0 || rawRect.height <= 0) return false;
-		let left = rawRect.left;
-		let top = rawRect.top;
-		let right = rawRect.right;
-		let bottom = rawRect.bottom;
-		function clipBox(cLeft: number, cTop: number, cRight: number, cBottom: number, clipX: boolean, clipY: boolean) {
+		const xs: ClipSpan = { start: rawRect.left, end: rawRect.right, mode };
+		const ys: ClipSpan = { start: rawRect.top, end: rawRect.bottom, mode };
+		function clipAxis(span: ClipSpan, clip: AxisClip, start: number, end: number) {
 			// EDGE_CASE: Computed CSS sizes and transformed DOMRects can round a shared layout edge differently.
 			const precision = 1 / 1024;
-			if (mode === 'Contain')
-				return (
-					(!clipX || (left >= cLeft - precision && right <= cRight + precision)) &&
-					(!clipY || (top >= cTop - precision && bottom <= cBottom + precision))
-				);
-			if (clipX) {
-				left = Math.max(left, cLeft);
-				right = Math.min(right, cRight);
+			if (clip === 'Open') return true;
+			// EDGE_CASE: Dom bounds ignore scroll position: a scrolling axis can bring its content anywhere into its box.
+			if (clip === 'Scroll' && bounds === 'Dom') {
+				span.start = start;
+				span.end = end;
+				span.mode = 'Intersect';
+			} else if (span.mode === 'Contain') return span.start >= start - precision && span.end <= end + precision;
+			else {
+				span.start = Math.max(span.start, start);
+				span.end = Math.min(span.end, end);
 			}
-			if (clipY) {
-				top = Math.max(top, cTop);
-				bottom = Math.min(bottom, cBottom);
-			}
-			return right > left && bottom > top;
+			return span.end > span.start;
+		}
+		function clipBox(left: number, top: number, right: number, bottom: number, x: AxisClip, y: AxisClip) {
+			return clipAxis(xs, x, left, right) && clipAxis(ys, y, top, bottom);
 		}
 		let cur: Element | null = el;
 		let depth = 0;
@@ -386,10 +388,7 @@ export function makeBrowserDom() {
 				if (++depth > 64) return false;
 				const state = clipOf(node, cache);
 				if (state._tag === 'Blocked') return false;
-				if (
-					state._tag === 'Box' &&
-					!clipBox(state.left, state.top, state.right, state.bottom, state.clipX, state.clipY)
-				)
+				if (state._tag === 'Box' && !clipBox(state.left, state.top, state.right, state.bottom, state.x, state.y))
 					return false;
 			}
 			if (doc === document) break;
@@ -397,14 +396,14 @@ export function makeBrowserDom() {
 			if (!frame || !frame.checkVisibility(visibility)) return false;
 			const { sx, sy, cLeft, cTop, cRight, cBottom, contentW, contentH } = frameTransform(frame);
 			if (contentW <= 0 || contentH <= 0 || sx <= 0 || sy <= 0) return false;
-			left = cLeft + left * sx;
-			right = cLeft + right * sx;
-			top = cTop + top * sy;
-			bottom = cTop + bottom * sy;
-			if (!clipBox(cLeft, cTop, cRight, cBottom, true, true)) return false;
+			xs.start = cLeft + xs.start * sx;
+			xs.end = cLeft + xs.end * sx;
+			ys.start = cTop + ys.start * sy;
+			ys.end = cTop + ys.end * sy;
+			if (!clipBox(cLeft, cTop, cRight, cBottom, 'Scroll', 'Scroll')) return false;
 			cur = frame;
 		}
-		return clipBox(0, 0, innerWidth, innerHeight, true, true);
+		return clipBox(0, 0, innerWidth, innerHeight, 'Scroll', 'Scroll');
 	}
 	function toTopPoint(el: Element, localX: number, localY: number) {
 		let x = localX;
@@ -713,6 +712,7 @@ export function makeBrowserDom() {
 		isTextarea,
 		isSelect,
 		isButton,
+		isAnchor,
 		isImage,
 		isSvg,
 		isIframe,
@@ -1762,6 +1762,13 @@ export const pageFunctions = {
 		if (!engine) return { _tag: 'NotFound' };
 		return engine.find(query, epoch);
 	},
+	revealRef: function (target: { ref: string; epoch: number }): RevealRefResult {
+		const engine: ReturnType<typeof makeBrowserRefs> | undefined = Object.getOwnPropertyDescriptor(
+			window,
+			Symbol.for('tabyoke.refs')
+		)?.get?.();
+		return engine ? engine.reveal(target) : { _tag: 'InPlace' };
+	},
 	scrollTarget: function (
 		target: { ref: string; epoch: number },
 		deltaX: number,
@@ -1835,7 +1842,7 @@ export function changesDocument(op: keyof typeof pageFunctions, args: readonly u
 		const first = args[0];
 		return (typeof first === 'object' && first !== null && !Array.isArray(first)) && 'scroll' in first && first.scroll === true;
 	}
-	return op === 'routeTo' || op === 'scrollToText' || op === 'scrollTarget';
+	return op === 'routeTo' || op === 'scrollToText' || op === 'scrollTarget' || op === 'revealRef';
 }
 
 export function extractDomText(
@@ -2115,8 +2122,8 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 		'input:not([type="hidden"]),textarea,select,[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[role="slider"],[contenteditable="true"],[contenteditable=""]';
 	const selector = actionSelector + ',' + controlSelector;
 	const decorative = '[aria-hidden="true"]';
-	const labelExcluded = buttons + ',input,select,textarea,' + decorative;
 	const fields = 'input,select,textarea';
+	const labelSkipped = fields + ',' + decorative;
 	const ownsSelector = selector + ',[tabindex]:not([tabindex="-1"])';
 	const excluded =
 		selector +
@@ -2128,6 +2135,7 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 		'form,fieldset,section,article,dialog,[role="region"],[role="group"],[role="dialog"],[role="tabpanel"]';
 	const interactiveRoles =
 		' button link menuitem tab option checkbox radio switch combobox slider textbox searchbox spinbutton listbox ';
+	const clickRoles = ' button link menuitem tab ';
 	const inputRoles = {
 		checkbox: 'checkbox',
 		radio: 'radio',
@@ -2279,9 +2287,8 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 		range.selectNode(node);
 		const raw = range.getBoundingClientRect();
 		if (raw.width <= 0 || raw.height <= 0) return false;
-		if (mode === 'Dom') return true;
 		const clipStart = (dom.isText(node) ? node.assignedSlot : null) ?? parent;
-		return dom.isClippedVisible(clipStart, raw, 'Contain', cache);
+		return dom.isClippedVisible(clipStart, raw, 'Contain', cache, mode);
 	}
 	function roleOf(element: Element) {
 		const explicit = element.getAttribute('role')?.trim().toLowerCase();
@@ -2645,13 +2652,19 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 				readonly segments: { block: Element; source: Text | HTMLImageElement; text: string }[];
 		  }
 		| { readonly _tag: 'Unverifiable' };
-	function recordEvidence(unit: Element, collectSegments = false, cache?: Map<Element, ClipState>): RecordEvidence {
+	function recordEvidence(
+		unit: Element,
+		scope: 'Identity' | 'Labels' | 'AllText' = 'Identity',
+		cache?: Map<Element, ClipState>,
+		mode: 'Viewport' | 'Dom' = 'Viewport'
+	): RecordEvidence {
 		let identity = '';
 		let failed = false;
 		const segments: { block: Element; source: Text | HTMLImageElement; text: string }[] = [];
-		const blockStack: (Element | undefined)[] = [collectSegments ? unit : undefined];
+		const skipped = scope === 'Labels' ? buttons + ',' + labelSkipped : labelSkipped;
+		const blockStack: (Element | undefined)[] = [scope === 'Identity' ? undefined : unit];
 		function append(source: Text | HTMLImageElement, block: Element, text: string) {
-			if (collectSegments && text && visibleText(source, cache)) segments.push({ block, source, text });
+			if (text && visibleText(source, cache, mode)) segments.push({ block, source, text });
 		}
 		function put(text: string, value?: string) {
 			if (identity.length + text.length + (value?.length ?? 0) > 8192) return false;
@@ -2683,7 +2696,7 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 				if (href !== null && (!put('href', href) || !put(URL.parse(href, node.baseURI)?.href ?? '')))
 					return fail();
 				if (dom.isImage(node) && (!put('src', node.src) || !put('alt', node.alt))) return fail();
-				if (block && node.matches(labelExcluded)) block = undefined;
+				if (block && node.matches(skipped)) block = undefined;
 				if (block) {
 					const display = dom.styleOf(node).display;
 					if (display !== 'contents' && !display.startsWith('inline')) block = node;
@@ -2710,8 +2723,18 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 		const rect = dom.toTopRect(element, element.getBoundingClientRect());
 		return rect ? { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 } : undefined;
 	}
+	function reachable(element: Element, cache?: Map<Element, ClipState>) {
+		return (
+			dom.isVisibleInTop(element) &&
+			dom.isClippedVisible(element, element.getBoundingClientRect(), 'Intersect', cache, 'Dom')
+		);
+	}
 	function owns(control: Element, target: Element) {
-		return target === control || dom.composedClosest(target, ownsSelector) === control;
+		for (let cur: Element | null = target; cur; cur = dom.composedParent(cur)) {
+			if (cur === control) return true;
+			if (cur.matches(ownsSelector)) return false;
+		}
+		return false;
 	}
 	function hit(element: Element, at: { x: number; y: number }) {
 		const { element: target } = dom.piercePoint(at.x, at.y);
@@ -2751,6 +2774,37 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 	}
 	function* scopedControls(roots: readonly Element[], status?: { truncated: boolean }) {
 		for (const node of dom.walkTrees(roots, 12_000, status)) if (node.matches(selector)) yield node;
+	}
+	const pointerContainers =
+		'html,body,main,nav,ul,ol,table,thead,tbody,tfoot,dialog,[role="dialog"],[role="alertdialog"],[role="menu"],[role="menubar"],[role="listbox"],[role="tablist"],[role="main"],[role="navigation"],[role="list"],[role="table"],[role="grid"],[role="treegrid"],[role="rowgroup"],[role="tree"]';
+	const controlOrLabel = selector + ',label';
+	function pointerRoots(nodes: readonly Element[]) {
+		const holdsControl = new Set<Element>();
+		const holdsDialog = new Set<Element>();
+		function mark(held: Set<Element>, node: Element) {
+			for (let up = dom.composedParent(node); up && !held.has(up); up = dom.composedParent(up)) held.add(up);
+		}
+		// PERF: One pass marks every element that holds a control or a dialog, instead of a subtree query per element.
+		for (const node of nodes) {
+			if (node.matches(controlOrLabel)) mark(holdsControl, node);
+			else if (node.matches('dialog,[role="dialog"],[role="alertdialog"]')) mark(holdsDialog, node);
+		}
+		const pointer = (node: Element) => dom.styleOf(node).cursor === 'pointer';
+		return (node: Element) => {
+			if (holdsControl.has(node) || holdsDialog.has(node) || !pointer(node)) return false;
+			const parent = dom.composedParent(node);
+			if (parent && pointer(parent)) {
+				if (!holdsControl.has(parent) || parent.matches(pointerContainers)) return false;
+				const grandparent = dom.composedParent(parent);
+				// EDGE_CASE: A clickable row that holds its own controls is clicked through its direct parts that hold none.
+				if (grandparent && pointer(grandparent)) return false;
+			}
+			return (
+				!node.matches(pointerContainers) &&
+				node.checkVisibility(dom.visibility) &&
+				!dom.hasComposedAncestor(node, controlOrLabel)
+			);
+		};
 	}
 	type RefLookup = { readonly ref: string; readonly epoch: number };
 	function makeRowEntry(
@@ -2855,6 +2909,14 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 		if (!element || !dom.inTopTree(element)) return undefined;
 		if (!validConnected(entry, element, 'Dom')) return undefined;
 		return element;
+	}
+	function reveal(target: RefLookup): RevealRefResult {
+		const state = check(target);
+		if (state._tag !== 'BlockedBeforeInput' || state.reason === 'Disabled') return { _tag: 'InPlace' };
+		const element = elementOf(target);
+		if (!element || !reachable(element)) return { _tag: 'InPlace' };
+		element.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+		return { _tag: 'Revealed' };
 	}
 	type Twin = { node: Element; role: string; name: string; rowPath?: Element[]; depth: number };
 	function updateTwinDepth<T extends Twin>(item: T, lastByKey: Map<string, T>) {
@@ -2978,7 +3040,7 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 			const { rowPath, depth } = item.twin;
 			const unit = rowPath?.[depth];
 			if (!unit || depth === 0 || depth > 12) continue;
-			if (!records.has(unit)) records.set(unit, recordEvidence(unit, true, clipCache));
+			if (!records.has(unit)) records.set(unit, recordEvidence(unit, 'Labels', clipCache));
 			const record = records.get(unit);
 			if (!record || record._tag === 'Unverifiable') continue;
 			const { segments, identity } = record;
@@ -3076,6 +3138,18 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 		}
 		return lines;
 	}
+	function nameMatcher(query: NameQuery): (name: string) => boolean {
+		if (query._tag === 'Pattern') {
+			const pattern = new RegExp(query.source, query.flags);
+			// EDGE_CASE: g and y flags make test() start at the lastIndex an earlier name left.
+			return (name) => {
+				pattern.lastIndex = 0;
+				return pattern.test(name);
+			};
+		}
+		const text = query.text.replace(/\s+/g, ' ').trim().toLowerCase();
+		return (name) => name.toLowerCase() === text;
+	}
 	function find(query: RefQuery, epoch: number): FindRefResult {
 		const url = location.href;
 		if (
@@ -3085,26 +3159,36 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 		)
 			return { _tag: 'NotFound' };
 		const wantedRole = query.role?.trim().toLowerCase() ?? '';
-		const wantedName = query.name.replace(/\s+/g, ' ').trim().toLowerCase();
+		const named = nameMatcher(query.name);
 		const wantedRow = query.row?.replace(/\s+/g, ' ').trim().toLowerCase() ?? '';
 		const clipCache = new Map<Element, ClipState>();
 		const matched: Twin[] = [];
-		const lastByKey = new Map<string, Twin>();
 		const scan = { truncated: false };
-		for (const node of scopedControls(activeRoots(scan), scan)) {
-			if (dom.hasComposedAncestor(node, '[data-tabyoke-agent],[aria-hidden="true"]')) continue;
-			const role = roleOf(node);
-			const domName = controlName(node, clipCache, 'Dom');
-			if (domName.toLowerCase() !== wantedName) continue;
-			if (wantedRole && role !== wantedRole) continue;
-			const item: Twin = { node, role, name: domName, depth: Infinity };
-			updateTwinDepth(item, lastByKey);
-			matched.push(item);
-		}
+		const nodes = dom.walkTrees(activeRoots(scan), 12_000, scan);
 		if (scan.truncated) return { _tag: 'IncompleteScan' };
+		function collect(pick: (node: Element) => boolean, onlyRole: string) {
+			const lastByKey = new Map<string, Twin>();
+			for (const node of nodes) {
+				if (!pick(node) || dom.hasComposedAncestor(node, '[data-tabyoke-agent],[aria-hidden="true"]')) continue;
+				const role = roleOf(node);
+				if (onlyRole && role !== onlyRole) continue;
+				const name = controlName(node, clipCache, 'Dom');
+				if (!named(name)) continue;
+				const item: Twin = { node, role, name, depth: Infinity };
+				updateTwinDepth(item, lastByKey);
+				matched.push(item);
+			}
+		}
+		collect((node) => node.matches(selector), wantedRole);
+		// EDGE_CASE: Plain-element menus click where their pointer cursor starts, even beside hidden copies such as a mobile menu.
+		if (
+			matched.every((item) => !item.node.checkVisibility(dom.visibility)) &&
+			(!wantedRole || clickRoles.includes(' ' + wantedRole + ' '))
+		)
+			collect(pointerRoots(nodes), '');
 		if (matched.length === 0) return { _tag: 'NotFound' };
 		const records = new Map<Element, RecordEvidence>();
-		function matchRow(item: Twin): { unit: Element; identity: string } | undefined {
+		function matchRow(item: Twin) {
 			const twin = item.depth > 0 && item.depth <= 12 ? item.rowPath?.[item.depth] : undefined;
 			const rawSemantic = dom.composedClosest(item.node, 'tr,li,article,[role="row"],[role="listitem"]');
 			const semantic =
@@ -3132,14 +3216,59 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 				}
 			}
 			for (const unit of candidates) {
-				if (!records.has(unit)) records.set(unit, recordEvidence(unit, true, clipCache));
-				const record = records.get(unit);
-				if (!record || record._tag === 'Unverifiable') continue;
-				const row = rowTextOf(record.segments, item.node, ' ');
-				if (row.replace(/\s+/g, ' ').trim().toLowerCase().includes(wantedRow))
-					return { unit, identity: record.identity };
+				const row = matchUnit(unit, item.node);
+				if (row) return row;
+			}
+			const unit = shared(item);
+			if (!unit || !dom.isAnchor(item.node)) return undefined;
+			const name = item.name.toLowerCase();
+			const group = matched.filter(
+				(other) =>
+					other.role === item.role && other.name.toLowerCase() === name && dom.composedContains(unit, other.node)
+			);
+			if (redundantText(group) !== item) return undefined;
+			for (const member of group) {
+				const row = matchUnit(unit, member.node);
+				if (row) return row;
 			}
 			return undefined;
+		}
+		function matchUnit(unit: Element, owner: Element) {
+			const record = records.get(unit) ?? recordEvidence(unit, 'AllText', clipCache, 'Dom');
+			records.set(unit, record);
+			return record._tag === 'Identified' &&
+				rowTextOf(record.segments, owner, ' ').replace(/\s+/g, ' ').trim().toLowerCase().includes(wantedRow)
+				? { unit, identity: record.identity }
+				: undefined;
+		}
+		const shared = (item: Twin) => (item.depth >= 0 && item.depth < 12 ? item.rowPath?.[item.depth + 1] : undefined);
+		// EDGE_CASE: Image links beside the one text link to the same place, in one small card, are redundant ways in (WCAG H2).
+		function redundantText(items: readonly Twin[]) {
+			const [first, second] = items;
+			const unit = first && shared(first);
+			if (!first || !second || !unit || !dom.isAnchor(first.node)) return undefined;
+			const { href } = first.node;
+			const name = first.name.toLowerCase();
+			let text: Twin | undefined;
+			for (const item of items) {
+				if (
+					shared(item) !== unit ||
+					item.role !== first.role ||
+					item.name.toLowerCase() !== name ||
+					!dom.isAnchor(item.node) ||
+					item.node.href !== href
+				)
+					return undefined;
+				const evidence = recordEvidence(item.node, 'AllText', clipCache, 'Dom');
+				if (
+					evidence._tag === 'Identified' &&
+					evidence.segments.some((segment) => dom.isText(segment.source) && segment.text.trim() !== '')
+				) {
+					if (text) return undefined;
+					text = item;
+				} else if (item.node.querySelector('img') === null) return undefined;
+			}
+			return text && recordEvidence(unit)._tag === 'Identified' ? text : undefined;
 		}
 		type FoundMatch = {
 			readonly item: Twin;
@@ -3149,8 +3278,12 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 		type FindAccumulator =
 			| { readonly _tag: 'Empty' }
 			| { readonly _tag: 'Blocked'; readonly reason: 'Disabled' | 'Obscured' }
-			| { readonly _tag: 'Matched'; readonly match: FoundMatch }
-			| { readonly _tag: 'Ambiguous'; readonly count: number };
+			| { readonly _tag: 'OnScreen' | 'Reachable'; readonly matches: [FoundMatch, ...FoundMatch[]] };
+		function tally(tag: 'OnScreen' | 'Reachable', match: FoundMatch): FindAccumulator {
+			if (acc._tag !== tag) return { _tag: tag, matches: [match] };
+			acc.matches.push(match);
+			return acc;
+		}
 		let acc: FindAccumulator = { _tag: 'Empty' };
 		for (const item of matched) {
 			const row = wantedRow ? matchRow(item) : undefined;
@@ -3160,20 +3293,22 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 				continue;
 			}
 			const at = point(item.node);
-			if (!at || !hit(item.node, at)) {
-				if (acc._tag === 'Empty') acc = { _tag: 'Blocked', reason: 'Obscured' };
-				continue;
+			if (at && hit(item.node, at)) {
+				const visibleName = controlName(item.node, clipCache);
+				if (named(visibleName)) {
+					acc = tally('OnScreen', { item, visibleName, row });
+					continue;
+				}
 			}
-			const visibleName = controlName(item.node, clipCache);
-			if (visibleName.toLowerCase() !== wantedName) continue;
-			if (acc._tag === 'Matched') acc = { _tag: 'Ambiguous', count: 2 };
-			else if (acc._tag === 'Ambiguous') acc = { _tag: 'Ambiguous', count: acc.count + 1 };
-			else acc = { _tag: 'Matched', match: { item, visibleName, row } };
+			if (acc._tag === 'OnScreen') continue;
+			if (reachable(item.node, clipCache)) acc = tally('Reachable', { item, visibleName: item.name, row });
+			else if (acc._tag === 'Empty') acc = { _tag: 'Blocked', reason: 'Obscured' };
 		}
 		if (acc._tag === 'Empty') return { _tag: 'NotFound' };
 		if (acc._tag === 'Blocked') return { _tag: 'BlockedBeforeInput', reason: acc.reason };
-		if (acc._tag === 'Ambiguous') return { _tag: 'Ambiguous', count: acc.count };
-		const chosen = acc.match;
+		const text = acc.matches.length > 1 ? redundantText(acc.matches.map((match) => match.item)) : undefined;
+		const chosen = acc.matches.length === 1 ? acc.matches[0] : text && acc.matches.find((match) => match.item === text);
+		if (!chosen) return { _tag: 'Ambiguous', count: acc.matches.length };
 		const activeRegistry =
 			state.registry._tag === 'Snapshot' && state.registry.url === url && state.registry.epoch === epoch
 				? state.registry
@@ -3182,10 +3317,7 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 		const id = controlIdentity(chosen.item.node, chosen.item.role, chosen.visibleName);
 		const twinUnit =
 			chosen.item.depth > 0 && chosen.item.depth <= 12 ? chosen.item.rowPath?.[chosen.item.depth] : undefined;
-		if (twinUnit) {
-			if (!records.has(twinUnit)) records.set(twinUnit, recordEvidence(twinUnit, false, clipCache));
-			if (records.get(twinUnit)?._tag === 'Unverifiable') return { _tag: 'NotFound' };
-		}
+		if (twinUnit && recordEvidence(twinUnit)._tag === 'Unverifiable') return { _tag: 'NotFound' };
 		if (id.rowState === 'Unverifiable') return { _tag: 'NotFound' };
 		const idKey = bindingIdentity(tier, chosen.item.role, chosen.visibleName, chosen.row?.identity ?? '', id.key);
 		const staged: StagedElementId[] = [];
@@ -3213,7 +3345,7 @@ export function makeBrowserRefs(labels: typeof refLabels) {
 		});
 		return { _tag: 'Found', ref, tier };
 	}
-	return { check, elementOf, snapshot, find, retire, owns, hit };
+	return { check, elementOf, reveal, snapshot, find, retire, owns, hit };
 }
 
 function installBrowserRefs(create: typeof makeBrowserRefs, labels: typeof refLabels) {

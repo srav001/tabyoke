@@ -7,27 +7,28 @@ import { normalizePolicy } from '../../src/core/config.ts';
 import { stoppedError } from '../../src/core/errors.ts';
 import { buildBrowserInstructions } from '../../src/core/instructions.ts';
 import { MCP_INIT_INSTRUCTIONS } from '../../src/core/tool-schema.ts';
-import { asReferenceText, base, contract, driverConfig, goldenPolicies } from '../fixtures/policy.ts';
+import { base, contract, driverConfig, goldenPolicies } from '../fixtures/policy.ts';
 
 const GOLDENS = [
-	'c1f7fad409ff02b946356dc6d577035b12695dcb3d9ab735396e5ba69f513ca8',
-	'6e7be51c9117a69b5d29d98f5300a3e9c8567f21fa38dbb1cefd5a930489d7ca',
-	'1bd5e04a59852dde88dec4a04dff793cf6f0d6e2ead6845caa6d0102faa693a4',
-	'bd41b026ad2bd1ceefb9426449023aeb30bf9a32d16bdc4dcf08311b72b87461',
-	'4b7b143c215f9c7948c43a4b36eb86734d94380d2f01d28d8d944b1a2135c0df',
-	'3e7f4b9ac8abe4184ef95a64f5ffecc6336d673e7097853c96d03cbfe2e932c8',
-	'f9dd0e64f9eaef5f7106b71defd2d5740986ccc77a335773de7492ce9fbb1ff9',
-	'759b9ac51e0d82942efc95a9713afe5de05d9dd3ad0a867d68fdb398adcc761c',
-	'bd8a0274b550c1f187237f7a1564d8ea247b36e3c2193182561b2207647e2610',
-	'3e7f4b9ac8abe4184ef95a64f5ffecc6336d673e7097853c96d03cbfe2e932c8',
-	'6d22c8fc9f7a1057775974644a0fbc7e28de41e817d5ae0752ec944ed11100a4',
-	'759b9ac51e0d82942efc95a9713afe5de05d9dd3ad0a867d68fdb398adcc761c'
+	'8364168874708798020f8737837afd70db26342754ca0198c8904c5a7e283407',
+	'6895e66040400319c21eae1532c0a99bf747f3ff73ae275f15c9d5911f828997',
+	'51efd0f9aa08186832b3e7aa4795b764ac0466cf8e31096ba9fade3b370ec745',
+	'767ed36197e14722f402a635588740be44e7785b1ec80a08a0788792107e2ce1',
+	'4979e7b18b547af9752c5e20922acfa9070381ff42297d11bfcb335a6772d79b',
+	'c1b952c2c78e4f390951035770db3dd062170b64c7d04246befbea7322edb5e6',
+	'aeae771857b0d66dc7c323b13839deea45e5135b3a57f62954e38d5e3fdc0f90',
+	'9cda83561cde8f38cb9085fb54829dc05a2eefe33d820ece3b84262e38b11dee',
+	'55c5e4feb6ce90f1b7e5edf7b73b9ca590c00cbfbd008ac93a2f99033dd93a9c',
+	'c1b952c2c78e4f390951035770db3dd062170b64c7d04246befbea7322edb5e6',
+	'887243a78c3587b168676ad45ed19de333c6c34caffb291d3d7f4744e4088dab',
+	'9cda83561cde8f38cb9085fb54829dc05a2eefe33d820ece3b84262e38b11dee'
 ];
 
-test('instructions-reference-byte-exact-parity', () => {
+test('instructions-golden', () => {
 	const hashes: string[] = [];
 	for (const policy of goldenPolicies()) {
-		const text = asReferenceText(buildBrowserInstructions(policy));
+		const text = buildBrowserInstructions(policy);
+		expect(text).not.toMatch(/\bcw\b/i);
 		hashes.push(createHash('sha256').update(text, 'utf8').digest('hex'));
 	}
 	expect(hashes).toHaveLength(12);
@@ -51,6 +52,33 @@ test('instructions-bug20-delta-wording', () => {
 			expect(text).toContain(phrase);
 		}
 	}
+});
+
+test('instructions-promote-batches-and-scripts', () => {
+	const scripted = normalizePolicy(base).unwrap();
+	const withheld = normalizePolicy({ ...base, scripting: 'Withheld' }).unwrap();
+	for (const text of [buildBrowserInstructions(scripted), MCP_INIT_INSTRUCTIONS]) {
+		expect(text).toContain('**Minimize turns:** Batch all steps for the current screen in one call');
+		expect(text).toContain('write one `browser_script` instead of sequential `browser_act` turns');
+		expect(text).toContain('—navigate and call `browser.observe()` inside it to see each new screen');
+		expect(text).toContain('End a batch before acting on a new view (use `browser_script` across views).');
+		expect(text).toContain(
+			'Live targets search the whole page, controls first, then clickable text; each action scrolls its target (a fill: its first field) into view'
+		);
+		expect(text).toContain('(`name`: full name in any case, or a RegExp;');
+		expect(text).toContain(
+			"for (const item of items) await browser.click({ role: 'button', name: 'Add to cart', row: item }); return { added: items };`"
+		);
+		expect(text).toContain('`refs` is `[{ ref, role, name }]` for the visible screen; pass `.ref`, not the entry.');
+		expect(text).toContain('Act (each settles before returning; skip routine `browser.wait`)');
+		expect(text).not.toContain('setTimeout');
+		expect(text).not.toContain('browser.wait(ms)');
+	}
+	const actOnly = buildBrowserInstructions(withheld);
+	expect(actOnly).toContain(
+		'Batch all steps for the current screen in one call (fill all fields, then click submit).'
+	);
+	expect(actOnly).not.toContain('browser_script');
 });
 
 test('instructions-mcp-init-plan-invariance', () => {
@@ -106,8 +134,31 @@ test('instructions-omit-capabilities-withheld-by-the-plan', () => {
 		'`tab_switch`',
 		'`downloads`',
 		'`diagnostics`',
-		'`browser.observe()`'
+		'`browser.observe()`',
+		'fill',
+		'browser.click',
+		'browser.find',
+		'Refs and live targets',
+		'instead of sequential'
 	]) {
+		expect(instructions).not.toContain(phrase);
+	}
+	expect(acquire).toHaveBeenCalledTimes(0);
+});
+
+test('instructions-read-only-script-names-no-act-tool', () => {
+	const acquire = vi.fn(async () => Result.err(stoppedError('Unexpected acquire')));
+	const policy = normalizePolicy({
+		...base,
+		configInput: driverConfig(
+			{ steps: new Set(), reads: new Set(['ReadText']), bridge: new Set(['read']) },
+			acquire
+		)
+	}).unwrap();
+	const instructions = buildBrowserInstructions(policy);
+	expect(instructions).toContain('**`browser_script`**: async JS with real `browser.*` calls');
+	expect(instructions).toContain('`browser.log(...)` keeps breadcrumbs on error or abort; return short JSON.');
+	for (const phrase of ['browser_act', 'Minimize turns', 'fill', 'browser.click', 'Targets:']) {
 		expect(instructions).not.toContain(phrase);
 	}
 	expect(acquire).toHaveBeenCalledTimes(0);

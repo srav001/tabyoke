@@ -24,7 +24,7 @@ export async function slowNavigation(command: Command) {
 	const reply = await click(command, refs.require({ name: 'Go slow destination' }));
 	const elapsed = Math.round(reply.browserMs);
 	assert(
-		reply.output.includes('SLOW_NAV_OK_3600'),
+		reply.output.includes('SLOW_NAV_OK_7000'),
 		`Did not wait for slow destination (${elapsed}ms): ${reply.output}`
 	);
 	return elapsed;

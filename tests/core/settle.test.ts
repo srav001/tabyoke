@@ -5,11 +5,12 @@ import { SETTLE_CANCEL_WAIT_MS } from '../../src/core/constants.ts';
 import type { DriverError } from '../../src/core/errors.ts';
 import { stoppedError } from '../../src/core/errors.ts';
 import { createPrivacyVault } from '../../src/core/privacy.ts';
-import type { DocumentIdentity } from '../../src/core/session-machine.ts';
+import type { DocumentId, DocumentIdentity } from '../../src/core/session-machine.ts';
 import type {
 	Activity,
 	DomQuietCall,
 	DomQuietReply,
+	NavigationPhase,
 	SettleJournalRecord,
 	SettleMode,
 	SettleParams,
@@ -146,26 +147,64 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-test('settle-moving-deadline-and-started-cap', async () => {
+test('settle that starts during a pending navigation holds until the cap', async () => {
+	const initial = ready(document(1), { ...EMPTY_ACTIVITY, navigation: 'Provisional', count: 1 });
+	const next = runSettle(harness(initial.slot).params);
+	await vi.advanceTimersByTimeAsync(36_000);
+	expect(await next).toMatchObject({ _tag: 'Elapsed', journal: { ms: 36_000, limit: 36_000 } });
+});
+
+test('settle ends a cancelled navigation on the action budget, or one navigation quiet window after it', async () => {
+	for (const [cancelAt, ms] of [
+		[1_000, 3_000],
+		[5_000, 5_330]
+	] as const) {
+		const a = ready(document(1), { ...EMPTY_ACTIVITY, count: 1 });
+		const h = harness(a.slot);
+		const outcome = runSettle(h.params);
+		await vi.advanceTimersByTimeAsync(500);
+		a.activity.set({ ...a.activity.get(), navigation: 'Provisional', revision: 1 });
+		await vi.advanceTimersByTimeAsync(cancelAt - 500);
+		a.activity.set({ ...a.activity.get(), navigation: 'Committed', revision: 2 });
+		await vi.advanceTimersByTimeAsync(ms - cancelAt);
+		expect(await outcome).toMatchObject({ _tag: 'Elapsed', journal: { ms, limit: ms } });
+	}
+});
+
+test('settle waits for the document that replaces a landed navigation and for its client redirect', async () => {
 	await vi.advanceTimersByTimeAsync(1_000);
 	const a = ready(document(1), { ...EMPTY_ACTIVITY, count: 1 });
 	const h = harness(a.slot);
 	const outcome = runSettle(h.params);
-	await vi.advanceTimersByTimeAsync(2_500);
+	await vi.advanceTimersByTimeAsync(500);
 	a.activity.set({ ...a.activity.get(), navigation: 'Provisional', revision: 1 });
-	await vi.advanceTimersByTimeAsync(1_500);
+	await vi.advanceTimersByTimeAsync(4_500);
+	a.activity.set({ ...a.activity.get(), navigation: 'Committed', revision: 2 });
+	h.slots.set({ _tag: 'NotReady' });
+	await vi.advanceTimersByTimeAsync(2_000);
 	const b = ready(document(2), { ...EMPTY_ACTIVITY, count: 1 });
 	h.slots.set(b.slot);
-	await vi.advanceTimersByTimeAsync(4_499);
+	await vi.advanceTimersByTimeAsync(1_000);
+	b.activity.set({ ...b.activity.get(), navigation: 'Provisional', revision: 1 });
+	await vi.advanceTimersByTimeAsync(7_000);
+	expect(h.journal).not.toHaveBeenCalled();
+	b.activity.set({ ...b.activity.get(), navigation: 'Committed', revision: 2 });
+	h.slots.set(ready(document(3), { ...EMPTY_ACTIVITY, count: 1 }).slot);
+	await vi.advanceTimersByTimeAsync(5_999);
 	expect(h.journal).not.toHaveBeenCalled();
 	await vi.advanceTimersByTimeAsync(1);
-	expect(await outcome).toMatchObject({ _tag: 'Elapsed', journal: { ms: 8_500, limit: 8_500, inflight: 1 } });
+	expect(await outcome).toMatchObject({ _tag: 'Elapsed', journal: { ms: 21_000, limit: 21_000, inflight: 1 } });
 	expect(h.journal).toHaveBeenCalledOnce();
+});
 
-	const initial = ready(document(1), { ...EMPTY_ACTIVITY, navigation: 'Provisional', count: 1 });
-	const next = runSettle(harness(initial.slot).params);
-	await vi.advanceTimersByTimeAsync(6_000);
-	expect(await next).toMatchObject({ _tag: 'Elapsed', journal: { ms: 6_000, limit: 6_000 } });
+test('settle keeps the action budget when the page is lost without a navigation', async () => {
+	const a = ready(document(1), { ...EMPTY_ACTIVITY, count: 1 });
+	const h = harness(a.slot);
+	const outcome = runSettle(h.params);
+	await vi.advanceTimersByTimeAsync(1_000);
+	h.slots.set({ _tag: 'NotReady' });
+	await vi.advanceTimersByTimeAsync(2_000);
+	expect(await outcome).toMatchObject({ _tag: 'Elapsed', journal: { ms: 3_000, limit: 3_000 } });
 });
 
 test('settle-blocking-gate-and-overlapping-timing', async () => {
@@ -251,38 +290,58 @@ test('settle anchors change mode to activity from a slot installed during primin
 	expectReleased(h, b);
 });
 
-test('settle deadline cap and navigation asymmetry matrix', () => {
-	const a = document(1);
-	const b = document(2);
-	for (const [limit, navigationAt, expected] of [
-		[3_000, 3_900, 9_900],
-		[4_000, 4_100, 10_000],
-		[12_000, 2_500, 13_000]
+test('settle deadline transitions', () => {
+	const a = document(1).generation;
+	const b = document(2).generation;
+	const doc = (generation: DocumentId, navigation: NavigationPhase) =>
+		({ _tag: 'Ready', generation, navigation }) as const;
+	const notReady = { _tag: 'NotReady' } as const;
+	const cap = 40_000;
+	const action = { _tag: 'Action', at: 4_000, cap, generation: a } as const;
+	const navigatingA = { _tag: 'Navigating', at: cap, resumeAt: 4_000, generation: a } as const;
+	const fixed = { _tag: 'Fixed', at: 5_000 } as const;
+	expect(settleDeadlineTransition(action, doc(a, 'Committed'), 1_000)).toBe(action);
+	expect(settleDeadlineTransition(action, notReady, 1_000)).toBe(action);
+	expect(settleDeadlineTransition(action, doc(a, 'Provisional'), 1_000)).toEqual(navigatingA);
+	expect(settleDeadlineTransition(navigatingA, doc(a, 'Provisional'), 2_000)).toBe(navigatingA);
+	expect(settleDeadlineTransition(navigatingA, notReady, 2_000)).toBe(navigatingA);
+	expect(settleDeadlineTransition(navigatingA, doc(a, 'Committed'), 2_000)).toEqual({ ...action, _tag: 'Landing' });
+	const landing = settleDeadlineTransition(navigatingA, doc(a, 'Committed'), 9_000);
+	expect(landing).toEqual({ _tag: 'Landing', at: 9_330, cap, generation: a });
+	expect(settleDeadlineTransition(landing, doc(a, 'Committed'), 9_100)).toBe(landing);
+	const held = { _tag: 'Navigating', at: cap, resumeAt: 9_330, generation: a } as const;
+	expect(settleDeadlineTransition(landing, notReady, 9_100)).toEqual(held);
+	expect(settleDeadlineTransition(landing, doc(a, 'Provisional'), 9_100)).toEqual(held);
+	expect(settleDeadlineTransition(landing, doc(b, 'Committed'), 9_100)).toEqual({
+		...action,
+		at: 15_100,
+		generation: b
+	});
+	for (const [now, at] of [
+		[1_000, 7_000],
+		[9_000, 15_000],
+		[38_000, cap]
 	] as const) {
-		const original = {
-			_tag: 'Action',
-			at: 1_000 + limit,
-			cap: 1_000 + Math.max(limit, 9_000),
-			generation: a.generation
-		} as const;
-		expect(settleDeadlineTransition(original, a.generation, 'Committed', navigationAt)).toBe(original);
-		expect(settleDeadlineTransition(original, a.generation, 'Provisional', navigationAt)).toEqual({
-			_tag: 'Fixed',
-			at: expected
+		expect(settleDeadlineTransition(action, doc(b, 'Committed'), now)).toEqual({ ...action, at, generation: b });
+		expect(settleDeadlineTransition(navigatingA, doc(b, 'Committed'), now)).toEqual({
+			...action,
+			at,
+			generation: b
 		});
-		expect(settleDeadlineTransition(original, b.generation, 'Committed', navigationAt)).toEqual({
-			_tag: 'Fixed',
-			at: expected
+		expect(settleDeadlineTransition(navigatingA, doc(b, 'Provisional'), now)).toEqual({
+			...navigatingA,
+			resumeAt: at,
+			generation: b
 		});
 	}
-	expect(
-		settleDeadlineTransition(
-			{ _tag: 'Action', generation: a.generation, at: 4_000, cap: 10_000 },
-			a.generation,
-			'Provisional',
-			1_000
-		)
-	).toEqual({ _tag: 'Fixed', at: 7_000 });
+	expect(settleDeadlineTransition({ ...action, at: 12_000 }, doc(b, 'Committed'), 1_000)).toEqual({
+		...action,
+		at: 12_000,
+		generation: b
+	});
+	for (const next of [doc(b, 'Committed'), doc(b, 'Provisional'), notReady]) {
+		expect(settleDeadlineTransition(fixed, next, 9_000)).toBe(fixed);
+	}
 });
 
 test('settle quiet profile checks each baseline and current field independently', async () => {
@@ -755,11 +814,11 @@ test('settle does not join a provisional document at the deadline', async () => 
 	const { target: a, run: h, outcome } = startTimedWait();
 	await flush();
 	navigating(a, 1);
-	await vi.advanceTimersByTimeAsync(5_999);
+	await vi.advanceTimersByTimeAsync(35_999);
 	expect(h.journal).not.toHaveBeenCalled();
 	await vi.advanceTimersByTimeAsync(1);
 	expect(h.journal).toHaveBeenCalledOnce();
-	expect(await outcome).toMatchObject({ _tag: 'Elapsed', journal: { ms: 6_000, limit: 6_000 } });
+	expect(await outcome).toMatchObject({ _tag: 'Elapsed', journal: { ms: 36_000, limit: 36_000 } });
 	expect([a.operations.length, a.send.mock.calls.length, a.retire.mock.calls.length]).toEqual([1, 0, 0]);
 	expect(stderr).not.toHaveBeenCalled();
 	expectReleased(h, a);
@@ -803,7 +862,7 @@ test('a navigation starting after the cancel is never stopped and the settle end
 	a.operations[0]?.physical.resolve();
 	await flush();
 	answer(b, 0, 1);
-	expect(await outcome).toMatchObject({ _tag: 'Settled', journal: { ms: 3_500, limit: 6_000 } });
+	expect(await outcome).toMatchObject({ _tag: 'Settled', journal: { ms: 3_500, limit: 9_500 } });
 	expect(stderr).not.toHaveBeenCalled();
 	expectReleased(h, b);
 });
@@ -815,10 +874,10 @@ test('a navigation starting after the quiet stop keeps the lease', async () => {
 	a.activity.set({ ...EMPTY_ACTIVITY, count: 1, revision: 1 });
 	await vi.advanceTimersByTimeAsync(2_500);
 	navigating(a, 2);
-	await vi.advanceTimersByTimeAsync(5_999);
+	await vi.advanceTimersByTimeAsync(33_499);
 	expect(h.journal).not.toHaveBeenCalled();
 	await vi.advanceTimersByTimeAsync(1);
-	expect(await outcome).toMatchObject({ _tag: 'Elapsed', journal: { ms: 8_500, limit: 8_500 } });
+	expect(await outcome).toMatchObject({ _tag: 'Elapsed', journal: { ms: 36_000, limit: 36_000 } });
 	expect(a.retire).not.toHaveBeenCalled();
 	expect(stderr).not.toHaveBeenCalled();
 	expectReleased(h, a);

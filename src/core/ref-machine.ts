@@ -1,7 +1,14 @@
 import { Buffer } from 'node:buffer';
 
 import { refLabels } from '../generated/injected-sources.ts';
-import { REF_HINT_CAP, REF_MAX_BYTES, REF_MAX_SAFE_ID, REF_NAME_CAP, REF_ROW_CAP } from './constants.ts';
+import {
+	LIVE_TARGET_NAME_MAX,
+	REF_HINT_CAP,
+	REF_MAX_BYTES,
+	REF_MAX_SAFE_ID,
+	REF_NAME_CAP,
+	REF_ROW_CAP
+} from './constants.ts';
 import { clipText } from './format.ts';
 import type { AcceptedProjection } from './page.ts';
 import type { DocumentGrant, DocumentId, DocumentIdentity, OwnerId, PageSlotView, Peer } from './session-machine.ts';
@@ -374,7 +381,7 @@ export function projectPublicRefs(params: RefProjectionInput): RefProjectionResu
 		) {
 			continue;
 		}
-		let name: string;
+		let fullName: string;
 		let row = '';
 		let hint = '';
 		let suffix = '';
@@ -383,13 +390,13 @@ export function projectPublicRefs(params: RefProjectionInput): RefProjectionResu
 			if (labels === undefined) {
 				continue;
 			}
-			name = clipText(labels.name, REF_NAME_CAP);
+			fullName = labels.name;
 			if (labels.row.length > 0) {
 				row = clipText(labels.row, REF_ROW_CAP);
 				suffix = ' @' + JSON.stringify(row);
 			}
 		} else {
-			name = clipText(rawName.replace(REF_WHITESPACE, ' ').trim(), REF_NAME_CAP);
+			fullName = rawName.replace(REF_WHITESPACE, ' ').trim();
 			if (rawHint._tag === 'Hint') {
 				hint = clipText(rawHint.text.replace(REF_WHITESPACE, ' ').trim(), REF_HINT_CAP);
 				if (hint.length > 0) {
@@ -397,7 +404,7 @@ export function projectPublicRefs(params: RefProjectionInput): RefProjectionResu
 				}
 			}
 		}
-		const baseLine = `${ref} ${role} ${JSON.stringify(name)}${suffix}`;
+		const baseLine = `${ref} ${role} ${JSON.stringify(clipText(fullName, REF_NAME_CAP))}${suffix}`;
 		const shownLine = isNew ? '*' + baseLine : baseLine;
 		const line = '\n' + shownLine;
 		const length = Buffer.byteLength(line);
@@ -415,7 +422,7 @@ export function projectPublicRefs(params: RefProjectionInput): RefProjectionResu
 		items.push({
 			ref,
 			role,
-			name,
+			name: clipText(fullName, LIVE_TARGET_NAME_MAX),
 			...(row ? { row } : undefined),
 			...(hint ? { hint } : undefined),
 			...(isNew ? { isNew: true } : undefined)

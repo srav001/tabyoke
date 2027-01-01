@@ -879,7 +879,9 @@ test('page-credential-dispatch-fence-race', async function () {
 	const h = fixturePage('App');
 	const { fake, target, check } = await credentialTarget(h);
 	const { document } = target;
-	expect((await h.page.findRef(document.generation, { name: 'Password' }, none)).unwrap()).toEqual({
+	expect(
+		(await h.page.findRef(document.generation, { name: { _tag: 'Text', text: 'Password' } }, none)).unwrap()
+	).toEqual({
 		_tag: 'Found',
 		ref: 'r1e2'
 	});
@@ -1856,7 +1858,7 @@ test('page-unavailable-app-does-not-record-a-visit-or-route', async function () 
 test('page-credential-fence-accepts-public-origin-but-not-an-origin-switch', async function () {
 	const h = fixturePage('App', { publicOrigin: 'http://public.local' });
 	const { target, check } = await credentialTarget(h, 'http://public.local/login');
-	await h.page.findRef(target.document.generation, { name: 'Password' }, none);
+	await h.page.findRef(target.document.generation, { name: { _tag: 'Text', text: 'Password' } }, none);
 	expect(h.page.verifyWriteTarget(target, check).isOk()).toBe(true);
 	expect(h.page.verifyWriteTarget(target, { ...check, expectedOrigin: 'http://app.local' }).isErr()).toBe(true);
 });

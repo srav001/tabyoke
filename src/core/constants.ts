@@ -66,12 +66,12 @@ export const SETTLE_QUIET_ACTION = Object.freeze({ networkMs: 80, domMs: 60 });
 export const SETTLE_QUIET_MICRO = Object.freeze({ networkMs: 40, domMs: 40 });
 export const SETTLE_ACTION_BUDGET_MS = 3_000;
 export const SETTLE_NAVIGATION_BUDGET_MS = 6_000;
-export const SETTLE_NAVIGATION_CAP_MS = 9_000;
 export const SETTLE_CANCEL_WAIT_MS = 250;
 
 export const REF_MAX_SAFE_ID = 9_800;
 export const REF_MAX_BYTES = 2_400;
 export const REF_NAME_CAP = 48;
+export const LIVE_TARGET_NAME_MAX = 256;
 export const REF_ROW_CAP = 48;
 export const REF_HINT_CAP = 56;
 export const OUTLINE_CAP = 250;

@@ -445,7 +445,9 @@ describe('pointer on real Chromium', () => {
 });
 
 async function click(page: TestPage, query: { name: string; row?: string }) {
-	const found = record(await page.evaluate(pageCall('findRef', [query, 2])));
+	const found = record(
+		await page.evaluate(pageCall('findRef', [{ ...query, name: { _tag: 'Text', text: query.name } }, 2]))
+	);
 	const publication: DriverPublication = { url: 'data:,', viewport: VIEWPORT, framePublication: 1 };
 	const reply = await checkedClickRef(
 		page.port,
@@ -477,6 +479,10 @@ function finishes(page: TestPage, kind: 'Release' | 'Block') {
 
 function downs(page: TestPage) {
 	return page.calls.reduce((count, call) => count + (call.params['type'] === 'mousePressed' ? 1 : 0), 0);
+}
+
+function card(name: string) {
+	return `<div><a href="#" role="button" aria-label="View details for ${name}"><span>${name}</span></a><div><button>Add</button></div></div>`;
 }
 
 const ROWS = '<ul><li>A <button>Delete</button></li><li>B <button>Delete</button></li></ul>';
@@ -535,6 +541,23 @@ describe('checked ref activation', () => {
 				{ _tag: 'OutcomeUnknown' },
 				1
 			]);
+		}));
+
+	it('matches a row by text inside another control of the card, as a role=button name link', () =>
+		withPage(card('A') + card('B'), async (page) => {
+			await page.evaluate(
+				"window.clicks = []; document.addEventListener('click', (e) => clicks.push(e.target.closest('div').parentElement.textContent))"
+			);
+			const digest = record(
+				await page.evaluate(
+					pageCall('pageDigest', [null, { _tag: 'Sample', epoch: 1, sample: 1, acceptedSample: 0 }, true])
+				)
+			);
+			expect(digest['refs']).toContainEqual(expect.objectContaining({ name: 'Add', row: '' }));
+			expect(digest['refs']).not.toContainEqual(expect.objectContaining({ name: 'Add', row: 'B' }));
+			const { tier, reply } = await click(page, { name: 'Add', row: 'B' });
+			expect([tier, reply.unwrap()]).toEqual(['RowBound', { _tag: 'Activated' }]);
+			expect(await page.evaluate('clicks')).toEqual(['BAdd']);
 		}));
 
 	it('sends no down when the hovered row redraws, and releases once', () =>

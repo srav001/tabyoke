@@ -111,7 +111,8 @@ export type LaunchFailure =
 
 export type UnitProgress =
 	| { readonly _tag: 'Single' }
-	| { readonly _tag: 'Multi'; readonly applied: number; readonly total: number };
+	| { readonly _tag: 'Multi'; readonly applied: number; readonly total: number }
+	| { readonly _tag: 'ViewOnly' };
 
 export type CurrentUnitDisposition =
 	| { readonly _tag: 'Idle' }

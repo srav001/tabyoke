@@ -510,7 +510,7 @@ test('mcp-script-guide: browser_script carries the browser API; other tools and 
 	s.send('tools/list', 1);
 	const tools = (await s.reply(1)).result!.tools!;
 	const script = tools.find((tool) => tool.name === 'browser_script')!;
-	expect(script.description.startsWith('Run async JS with `browser`')).toBe(true);
+	expect(script.description.startsWith('Default for flows across screens')).toBe(true);
 	for (const api of ['browser.observe', 'browser.click', 'browser.fill', 'browser.navigate']) {
 		expect(script.description).toContain(api);
 	}

@@ -31,6 +31,7 @@ import {
 	MAX_FILL_FIELDS,
 	PILOT_UNOPENED_ITEM_MAX,
 	PILOT_UNOPENED_MAX,
+	SCRIPT_WALL_MS,
 	SNAPSHOT_LIMIT
 } from './constants.ts';
 import type { DriverCapabilities } from './driver.ts';
@@ -38,7 +39,14 @@ import type { RefusedError } from './errors.ts';
 import { InvalidArgumentsError, refusedError } from './errors.ts';
 import type { JsonRecord, JsonValue } from './format.ts';
 import { isBoolean, isFiniteNumber, isJsonArray, isNonEmpty, isObject, isString } from './guards.ts';
-import { buildBrowserInstructions, buildMcpInitInstructions, buildScriptNote } from './instructions.ts';
+import {
+	buildBrowserInstructions,
+	buildMcpInitInstructions,
+	buildScriptNote,
+	scriptActs,
+	scriptingAdvertised,
+	WAIT_REASON
+} from './instructions.ts';
 import type { ScriptOp } from './script-runner.ts';
 import type { PromptDecision } from './session-machine.ts';
 
@@ -411,7 +419,7 @@ const clickCount: Field<1 | 2> = {
 };
 const submit = booleanField(false, 'submit must be a boolean.', 'fill: press Enter after last field');
 const url = basicText('url is required.', 'navigate: URL or path', 1, MAX_URL_CHARS);
-const milliseconds = numberField('milliseconds', 'wait: 0–10000 ms; timers/loading only');
+const milliseconds = numberField('milliseconds', `wait: 0–${MAX_WAIT_MS} ms; ${WAIT_REASON} only`);
 const edge = enumField('edge', ['top', 'bottom'], 'scroll: whole page to top or bottom');
 const deltaX = numberField('deltaX', 'scroll: horizontal px');
 const deltaY = numberField('deltaY', 'scroll: vertical px');
@@ -457,7 +465,7 @@ const pathListError = `sourcePaths must contain 1 to ${MAX_UPLOAD_FILES} approve
 const scriptCode = textField(
 	BROWSER_MAX_SCRIPT_CODE_CHARS,
 	`code must contain 1 to ${BROWSER_MAX_SCRIPT_CODE_CHARS} non-whitespace characters.`,
-	'Plain JS async body receiving `browser`; return JSON value.',
+	'Plain JS async body receiving `browser`; return a short JSON summary.',
 	1,
 	true
 );
@@ -1058,14 +1066,12 @@ export const canonicalOperationVocabulary: OperationAllowance = {
 	bridge: CANONICAL_BRIDGE
 };
 
-export const MCP_INIT_INSTRUCTIONS = buildMcpInitInstructions(
-	buildScriptNote({
-		scripting: 'Enabled',
-		allowance: canonicalOperationVocabulary,
-		profile: 'ChromeDirect',
-		credentials: { _tag: 'Disabled' }
-	})
-);
+export const MCP_INIT_INSTRUCTIONS = buildMcpInitInstructions({
+	scripting: 'Enabled',
+	allowance: canonicalOperationVocabulary,
+	profile: 'ChromeDirect',
+	credentials: { _tag: 'Disabled' }
+});
 
 const PAGE_ACT = new Set<string>(BROWSER_PAGE_WITHHELD_ACT);
 const PAGE_READ = new Set<string>(BROWSER_PAGE_WITHHELD_READ);
@@ -1286,10 +1292,22 @@ const ASK_TOOL = define(
 	{ reason: askReason.schema },
 	'reason'
 );
-const ACT_PREFIX = `Run 1 to ${BROWSER_MAX_BATCH_STEPS} browser actions in order; stops at the first failure or unhandled dialog and returns Page state, Outline, Facts, Refs, and `;
-const SCRIPT_PREFIX = `Run async JS with \`browser\` (max ${BROWSER_MAX_SCRIPT_CALLS} calls, 60s); returns JSON + one final `;
 const ACT_END = { None: 'visible Text.', Auto: 'one final screenshot (defaults to screenshot: "auto").' } as const;
 const SCRIPT_END = { None: 'text observation.', Auto: 'observation (defaults to screenshot: "auto").' } as const;
+function actDescription(policy: PlanPolicy): string {
+	const { steps } = policy.allowance;
+	const fill = steps.has('ActFill') && steps.has('ActClick') ? ' (e.g. fill + click submit)' : '';
+	const route = scriptActs(policy)
+		? ` For multi-screen flows, checklists, or loops, use \`${BROWSER_TOOL_IDS.script}\`.`
+		: '';
+	return `Run 1–${BROWSER_MAX_BATCH_STEPS} actions on the current screen in one turn${fill}.${route} Stops on first failure or unhandled dialog; returns Page state, Outline, Facts, Refs, and ${ACT_END[policy.defaultScreenshot]}`;
+}
+function scriptDescription(policy: PlanPolicy): string {
+	const scope = scriptActs(policy)
+		? 'flows across screens, item loops, checklists, pagination, and audits'
+		: 'several reads and checks';
+	return `Default for ${scope} in one turn: async JS with real \`browser.*\` calls (max ${BROWSER_MAX_SCRIPT_CALLS} calls, ${SCRIPT_WALL_MS / 1_000}s); returns JSON + one final ${SCRIPT_END[policy.defaultScreenshot]}`;
+}
 function readDescription(reads: OperationAllowance['reads']): string {
 	const hints: string[] = [];
 	if (reads.has('ReadObserve')) {
@@ -1320,10 +1338,7 @@ export function resolveToolPlan(policy: PlanPolicy): ToolPlan {
 }
 
 function buildToolPlan(input: PlanPolicy): ToolPlan {
-	const policy: PlanPolicy =
-		input.scripting === 'Enabled' && input.allowance.bridge.size === 0
-			? { ...input, scripting: 'Withheld' }
-			: input;
+	const policy: PlanPolicy = scriptingAdvertised(input) ? input : { ...input, scripting: 'Withheld' };
 	const profile = projectFillPolicy(policy);
 	const actions: string[] = [];
 	const actionFields: Record<string, JsonSchemaObject> = {};
@@ -1374,7 +1389,7 @@ function buildToolPlan(input: PlanPolicy): ToolPlan {
 		tools.push(
 			define(
 				BROWSER_TOOL_IDS.act,
-				ACT_PREFIX + ACT_END[policy.defaultScreenshot],
+				actDescription(policy),
 				{ steps, screenshot: SCREENSHOT_PARAMS[policy.defaultScreenshot] },
 				'steps'
 			)
@@ -1387,7 +1402,7 @@ function buildToolPlan(input: PlanPolicy): ToolPlan {
 		tools.push(
 			define(
 				BROWSER_TOOL_IDS.script,
-				SCRIPT_PREFIX + SCRIPT_END[policy.defaultScreenshot],
+				scriptDescription(policy),
 				{ code: scriptCode.schema, screenshot: SCREENSHOT_PARAMS[policy.defaultScreenshot] },
 				'code'
 			)
@@ -1401,7 +1416,7 @@ function buildToolPlan(input: PlanPolicy): ToolPlan {
 	}
 	return Object.freeze({
 		tools: deepFreeze(tools),
-		instructions: buildBrowserInstructions(policy, scriptGuide),
+		instructions: buildBrowserInstructions(policy),
 		scriptGuide,
 		signature: JSON.stringify(tools),
 		decode

@@ -91,6 +91,7 @@ import type {
 	CompleteCommand,
 	Command,
 	FillField,
+	FillTarget,
 	PointTarget,
 	ReadCommand,
 	Resolution,
@@ -443,6 +444,7 @@ const COMPLETED = { _tag: 'Completed', reply: { output: 'Browser-use action comp
 const NEXT_PROMPT = 'Another user prompt opened.';
 const NONE = { _tag: 'None' } as const;
 const SINGLE = { _tag: 'Single' } as const;
+const VIEW_ONLY = { _tag: 'ViewOnly' } as const;
 const SCROLL_EDGE_BUDGET_MS = 5_000;
 const SCROLL_EDGE_MAX_ROUNDS = 10;
 const SCROLL_EXPIRED_MESSAGE = 'The scroll time limit elapsed.';
@@ -505,7 +507,9 @@ export function isSettledBeforeUnload(
 
 export function hasNoPhysicalEffects(unit: CommandProgress['currentUnit']): boolean {
 	return (
-		unit._tag === 'Idle' || (unit._tag === 'Prepared' && (unit.units._tag === 'Single' || unit.units.applied === 0))
+		unit._tag === 'Idle' ||
+		(unit._tag === 'Applied' && unit.units._tag === 'ViewOnly') ||
+		(unit._tag === 'Prepared' && (unit.units._tag !== 'Multi' || unit.units.applied === 0))
 	);
 }
 
@@ -793,6 +797,31 @@ export function createCommandExecutor(deps: {
 			: page.evaluate(document, op, args, { _tag: 'Write', gate: operation.gate, unit });
 	}
 
+	async function revealFirst(
+		document: DocumentIdentity,
+		target: FillTarget,
+		context: StepContext,
+		operation: Operation
+	): Promise<Result<void, BrowserError>> {
+		if (target._tag !== 'Ref') {
+			return Result.ok();
+		}
+		const published = page.publishedRefEpoch(document, target.ref);
+		if (published._tag === 'Missing') {
+			return Result.ok();
+		}
+		const revealed = await evaluateWrite(
+			document,
+			'revealRef',
+			[{ ref: target.ref, epoch: published.epoch }],
+			writeUnitMetadata('reveal', context.stepIndex, WRITE_ORDINARY_DEADLINE_MS, VIEW_ONLY),
+			operation
+		);
+		return revealed.isOk() && revealed.value._tag === 'Revealed'
+			? await settleStep({ _tag: 'Micro', policy: context.policy }, operation.job, operation.cancel)
+			: revealed.map(() => undefined);
+	}
+
 	function runNavigate(
 		intent: NavigationIntent,
 		context: StepContext,
@@ -811,9 +840,7 @@ export function createCommandExecutor(deps: {
 					job.job.attribution
 				)
 			);
-			return await page.onDocument(moved.document.generation, function settleNavigation() {
-				return act(event, { url: moved.document.url }, { _tag: 'Navigation' }, job, cancel);
-			});
+			return await act(event, { url: moved.document.url }, { _tag: 'Navigation' }, job, cancel);
 		});
 	}
 
@@ -952,6 +979,7 @@ export function createCommandExecutor(deps: {
 				if (command.sourcePaths.end._tag === 'Rejected') {
 					return Result.err(refusedError(command.sourcePaths.end.message));
 				}
+				yield* Result.await(revealFirst(document, command.target, context, operation));
 				const point = yield* Result.await(resolvePoint(document, command.target, context.resolve, job, cancel));
 				if (point._tag === 'Report') {
 					return Result.ok(point);
@@ -1171,6 +1199,9 @@ export function createCommandExecutor(deps: {
 					return prepareFillValues(command.fields, document, signal);
 				})
 			);
+			for (const { target } of command.fields.items.slice(0, 1)) {
+				yield* Result.await(revealFirst(document, target, context, operation));
+			}
 			const fields: PreparedFormField[] = [];
 			for (const field of values) {
 				const { target } = field;
@@ -1308,6 +1339,7 @@ export function createCommandExecutor(deps: {
 					const document = yield* Result.await(page.document(cancel));
 					const pinned = yield* page.resolveWriteTarget(document);
 					const target = command.target;
+					yield* Result.await(revealFirst(document, target, context, operation));
 					if (
 						command._tag === 'ActClick' &&
 						target._tag === 'Ref' &&
@@ -1366,6 +1398,7 @@ export function createCommandExecutor(deps: {
 				case 'ActDrag': {
 					const document = yield* Result.await(page.document(cancel));
 					const target = yield* page.resolveWriteTarget(document);
+					yield* Result.await(revealFirst(document, command.from, context, operation));
 					const start = yield* Result.await(resolve(document, command.from));
 					if (start._tag === 'Report') {
 						return Result.ok(start);

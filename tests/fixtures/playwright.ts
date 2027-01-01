@@ -199,7 +199,12 @@ export function inspectSessions(
 
 export async function checkedClick(target: WriteTarget, query: { name: string; row?: string }, gate = fixtureGate) {
 	const driver = target.lease.driver;
-	const found = (await driver.evaluate('findRef', [query, 2], { _tag: 'Read', cancel: NONE })).unwrap();
+	const found = (
+		await driver.evaluate('findRef', [{ ...query, name: { _tag: 'Text', text: query.name } }, 2], {
+			_tag: 'Read',
+			cancel: NONE
+		})
+	).unwrap();
 	if (found._tag !== 'Found') {
 		return unexpected();
 	}

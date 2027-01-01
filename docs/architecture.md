@@ -82,7 +82,9 @@ Writes run one unit at a time (`src/core/control.ts`).
 
 After a step, `src/core/settle.ts` waits for pending network requests to finish and then for the DOM to stay quiet.
 
-- Clicks and fills get up to 3 s, navigations 6 s, extended up to 9 s while navigation continues.
+- Clicks and fills get up to 3 s and navigations 6 s. While a navigation an action started is in flight, including
+  a client redirect from the new page, the settle holds; each new document then gets the 6 s navigation budget. One
+  settle is capped at 36 s: the 30 s navigation watchdog plus one navigation budget.
 - Small actions use shorter quiet windows than navigations.
 - Long-running background requests stop counting after a cutoff, so polling does not hold a reply.
 - The in-page wait is cancelled explicitly. A wait that does not stop retires the document lease.
