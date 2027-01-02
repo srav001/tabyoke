@@ -24,7 +24,8 @@ npm install effect@4          # only for tabyoke/effect
 
 ## Configure
 
-Create `~/.config/tabyoke/config.json` and keep it writable only by you (`chmod 600`):
+Create `~/.config/tabyoke/config.json` (on Windows, `%APPDATA%\tabyoke\config.json`). On macOS and Linux keep it
+writable only by you (`chmod 600`):
 
 ```json
 {
@@ -92,14 +93,18 @@ Calls return a [`better-result`](https://www.npmjs.com/package/better-result) `R
 ```ts
 import { Effect } from 'effect';
 import { createSessionScoped } from 'tabyoke/effect';
+import type { EffectSessionOptions } from 'tabyoke/effect';
 
 // `options` names each host decision; see docs/effect.md.
+declare const options: EffectSessionOptions;
+
 const program = Effect.scoped(
 	Effect.gen(function* () {
 		const session = yield* createSessionScoped(options);
 		return yield* session.read({ mode: 'text' });
 	})
 );
+console.log((await Effect.runPromise(program)).output);
 ```
 
 ## Docs

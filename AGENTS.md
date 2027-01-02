@@ -1,9 +1,9 @@
 # tabyoke
 
-A fast, text-first browser for coding agents over the user's installed Chromium: an MCP server, a Promise SDK and an
-Effect adapter. Every name-derived string comes from `PKG_NAME` and `PKG_CONFIG_ENV` in `src/core/constants.ts`.
-Page scripts are serialized, so their names (`Symbol.for('tabyoke.…')`, `<tabyoke-agent>`) are literals; a test ties
-them to `PKG_NAME`.
+A fast, text-first browser for coding agents over the user's installed Chromium: an MCP server, a Promise SDK, and
+Effect and Playwright adapters. Every name-derived string comes from `PKG_NAME` and `PKG_CONFIG_ENV` in
+`src/core/constants.ts`. Page scripts are serialized, so their names (`Symbol.for('tabyoke.…')`, `<tabyoke-agent>`) are
+literals; a test ties them to `PKG_NAME`.
 
 ## Docs (they ship inside `node_modules/tabyoke/docs/`)
 

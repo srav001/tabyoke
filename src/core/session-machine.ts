@@ -632,7 +632,7 @@ export const PENDING_PROMPT_MESSAGE =
 
 export const NO_PROMPT_MESSAGE = 'No user prompt is pending.';
 
-export const MISSING_SESSION_MESSAGE = 'A valid OpenCode session ID is required.';
+export const MISSING_SESSION_MESSAGE = 'A valid session ID is required.';
 
 export const AUTONOMOUS_ASK_OUTPUT = "You are running autonomously and can't pass control to the user.";
 

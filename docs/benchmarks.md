@@ -1,7 +1,7 @@
 # Benchmarks
 
-These are simulations: no model is called, and model turns are replayed or scripted. A live-model comparison is
-pending.
+A conformance suite checks both drivers. Two kinds of comparison measure this package against the reference harness
+it follows: live runs with a real model, and simulations where model turns are replayed or scripted.
 
 ## Conformance suite
 
@@ -17,7 +17,28 @@ the dev dependencies, an installed Playwright headless shell (or `BW_CHROMIUM_PA
 and free loopback ports 4311 and 4312. It prints `N/M <driver> conformance outcomes passed` and exits non-zero on any
 failure.
 
-## Comparison simulations
+## Live model
+
+The same agent app ran the same tasks twice: once with the reference harness and once with this package in its place,
+through `tabyoke/effect`. The model was `meta/muse-ember-1.1` with low reasoning, over OpenRouter, in Docker limited to
+1 vCPU and 2 GB. There were 4 multi-step flows on public demo sites (a shop checkout, an HR app, and a set of classic UI
+test pages), run for 3 alternating rounds per side on 2 January 2027.
+
+| Mean per round of 4 flows | Reference harness | This package |
+| ------------------------- | ----------------- | ------------ |
+| Flows passed (all rounds) | 12/12             | 12/12        |
+| Wall time                 | 263.7 s           | 181.6 s      |
+| Model time                | 180.4 s           | 116.3 s      |
+| Tool time                 | 89.1 s            | 73.2 s       |
+| Model requests            | 102               | 58           |
+| Cost                      | $0.01316          | $0.01216     |
+
+This package's runs made no timed waits. Their 6 condition waits were all for loaders that did real work (about 5 s
+each), and no settle took over 6 s. Model requests and model time vary from round to round with the model's choices.
+
+## Simulations
+
+### Setup
 
 Four simulations compare this package with the reference harness it follows. Speed, CPU and memory runs use Docker
 limited to 1 vCPU and 2 GB (`--cpus=1 --memory=2g --memory-swap=2g`), with identical flags for both sides.
@@ -31,7 +52,7 @@ limited to 1 vCPU and 2 GB (`--cpus=1 --memory=2g --memory-swap=2g`), with ident
 
 The comparison runners and their recordings are not part of this repository.
 
-## Results (simulated model)
+### Results
 
 One of the 4 web flows runs on a live public demo site whose pages and data change between runs. Its failures were
 the same on both sides, so it is counted separately.
