@@ -4,7 +4,7 @@ import type { CleanupStack } from '../core/cleanup.ts';
 import { NONE, feed } from '../core/driver-support.ts';
 import type { DriverDiagnostic } from '../core/driver.ts';
 import type { RefusedError, DriverError } from '../core/errors.ts';
-import { pageChangedError, refusedError } from '../core/errors.ts';
+import { driverFailure, pageChangedError } from '../core/errors.ts';
 import type { JsonRecord, JsonValue } from '../core/format.ts';
 import { presence } from '../core/guards.ts';
 import type { Presence } from '../core/guards.ts';
@@ -168,7 +168,7 @@ export async function prepareTab(params: TabParams): Promise<Result<Tab, DriverE
 	): Promise<Result<JsonRecord, DriverError>> {
 		const reply = await connection.send({ route, method, params: args, cancel });
 		return reply.mapError((error): DriverError =>
-			error._tag === 'CdpProtocolError' ? refusedError(error.message, error) : error
+			error._tag === 'CdpProtocolError' ? driverFailure(error) : error
 		);
 	}
 

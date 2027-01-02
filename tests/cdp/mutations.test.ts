@@ -577,6 +577,49 @@ describe('direct CDP checked click', () => {
 });
 
 describe('direct CDP browser writes', () => {
+	test.each(['Field', 'Files'] as const)(
+		'reports a %s write NotApplied when the page navigates while the pointer reaches it',
+		async (kind) => {
+			const page = await open('/', { overlay: { pointer: 'Animated', edge: 'Off' } });
+			const signal = new AbortController().signal;
+			let request: PhysicalRequest;
+			if (kind === 'Field') {
+				const fields = [{ target: { _tag: 'Selector', selector: '#t' }, value: 'no' } as const];
+				const form = (await page.driver.prepareForm(page.target, 'Strict', fields, signal)).unwrap();
+				assert(form._tag === 'Fields');
+				request = { _tag: 'Field', field: form.fields[0]! };
+			} else {
+				const point = { x: 20, y: 330 };
+				const box = (await page.driver.prepareUploadTarget(page.target, point, { _tag: 'None' })).unwrap();
+				const file = {
+					name: 'a.txt',
+					mimeType: 'text/plain',
+					byteCount: 1,
+					stagedPath: join(page.files, 'a.txt')
+				};
+				const files: AuthorizedUploadFiles = { _tag: 'LocalPaths', files: [file] };
+				request = { _tag: 'Files', target: box._tag === 'Direct' ? box.element : unexpected(), files };
+			}
+			const write = (await page.driver.prepareMutation(page.target, request, signal)).unwrap();
+			const send = vi.spyOn(page.chromium.connection, 'send');
+			const forward = send.getMockImplementation() ?? unexpected();
+			let moved = false;
+			send.mockImplementation(async (command) => {
+				const reply = await forward(command);
+				// EDGE_CASE: The first call on the box reads where to draw the pointer.
+				if (command.method === 'Runtime.callFunctionOn' && !moved) {
+					moved = true;
+					await page.evaluate("location.assign('/next')");
+					await vi.waitFor(() => expect(page.driver.publication().url).toBe(origin + '/next'));
+				}
+				return reply;
+			});
+			const result = await submit(write);
+			expect(result.isErr() && result.error.disposition._tag).toBe('NotApplied');
+			expect(page.count(/^DOM\.setFileInputFiles$/)).toBe(0);
+		}
+	);
+
 	test('switches tabs, resizes, emulates media in every frame, and reports the address after travel', async () => {
 		const page = await open('/framed');
 		await run(page, { _tag: 'Resize', viewport: { width: 500, height: 400 } });

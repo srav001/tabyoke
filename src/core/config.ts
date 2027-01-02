@@ -5,6 +5,7 @@ import { isAbsolute, posix, win32 } from 'node:path';
 
 import { Result } from 'better-result';
 
+import type { AgentOverlayPolicy, EdgeStyle, PointerStyle } from './browser-wire.ts';
 import {
 	BROWSER_MAX_BROWSER_STEPS,
 	BROWSER_MAX_VIEWPORT_PIXELS,
@@ -75,6 +76,8 @@ export type ConnectionConfig = LaunchConnectionConfig | AttachConnectionConfig |
 
 export type CursorPacing = 'Demo' | 'Audit' | 'None';
 
+export type { AgentOverlayPolicy, EdgeStyle, PointerStyle };
+
 export type SourceInput =
 	| { readonly _tag: 'Connection'; readonly config: ConnectionConfig; readonly cursorPacing?: CursorPacing }
 	| DriverSessionSource;
@@ -84,6 +87,8 @@ export interface ResolvedConfig {
 	readonly configPath: string;
 	readonly connection: ConnectionConfig;
 	readonly defaultScreenshot: DefaultScreenshot;
+	readonly pointer: PointerStyle;
+	readonly edge: EdgeStyle;
 	readonly maxSteps: number;
 	readonly uploads: ResolvedUploadPolicy;
 	readonly downloads: DownloadStagingPolicy;
@@ -328,7 +333,7 @@ export interface NormalizedCall {
 	readonly cancel: WaitCancel;
 }
 
-export interface ResolvedSessionPolicy {
+export interface ResolvedSessionPolicy extends AgentOverlayPolicy {
 	readonly source: ResolvedSource;
 	readonly allowance: OperationAllowance;
 	readonly view: ViewPolicy;
@@ -393,6 +398,8 @@ const CONFIG_KEYS = new Set([
 	'version',
 	'connection',
 	'defaultScreenshot',
+	'pointer',
+	'edge',
 	'maxSteps',
 	'allowedUploadDirs',
 	'sharedUploadStagingDir',
@@ -494,6 +501,8 @@ interface RawConfigRecord {
 	readonly userDataDir?: unknown;
 	readonly consentTimeoutMs?: unknown;
 	readonly defaultScreenshot?: unknown;
+	readonly pointer?: unknown;
+	readonly edge?: unknown;
 	readonly maxSteps?: unknown;
 	readonly allowedUploadDirs?: unknown;
 	readonly sharedUploadStagingDir?: unknown;
@@ -769,6 +778,8 @@ const TEMP_DOWNLOADS = Object.freeze({ _tag: 'SessionTemp' } as const);
 const PRIVATE_STAGING = Object.freeze({ _tag: 'Private' } as const);
 const FILE_DEFAULTS = {
 	defaultScreenshot: 'None',
+	pointer: 'Off',
+	edge: 'Off',
 	maxSteps: BROWSER_MAX_BROWSER_STEPS,
 	uploads: DENIED_UPLOADS,
 	downloads: TEMP_DOWNLOADS
@@ -937,6 +948,19 @@ export async function loadConfig(
 	return read.andThen((text) => decodeConfigFile(text, targetPath));
 }
 
+function decodeOverlay(
+	{ pointer, edge }: Pick<RawConfigRecord, 'pointer' | 'edge'>,
+	path?: string
+): Result<AgentOverlayPolicy, ConfigError> {
+	if (pointer !== 'Off' && pointer !== 'Animated') {
+		return Result.err(configError('Invalid pointer.', 'Specify Off or Animated.', path));
+	}
+	if (edge !== 'Off' && edge !== 'Thin' && edge !== 'Bold') {
+		return Result.err(configError('Invalid edge.', 'Specify Off, Thin or Bold.', path));
+	}
+	return Result.ok({ pointer, edge });
+}
+
 function decodeConfigFile(text: string, targetPath: string): Result<ResolvedConfig, ConfigError> {
 	return Result.gen(function* () {
 		const json = yield* Result.try({
@@ -956,6 +980,8 @@ function decodeConfigFile(text: string, targetPath: string): Result<ResolvedConf
 		const connection = yield* validateConnectionConfig(raw.connection, targetPath);
 		const {
 			defaultScreenshot = FILE_DEFAULTS.defaultScreenshot,
+			pointer = FILE_DEFAULTS.pointer,
+			edge = FILE_DEFAULTS.edge,
 			maxSteps = FILE_DEFAULTS.maxSteps,
 			allowedUploadDirs = [],
 			sharedUploadStagingDir,
@@ -964,6 +990,7 @@ function decodeConfigFile(text: string, targetPath: string): Result<ResolvedConf
 		if (defaultScreenshot !== 'None' && defaultScreenshot !== 'Auto') {
 			return Result.err(configError('Invalid defaultScreenshot.', 'Specify None or Auto.', targetPath));
 		}
+		const overlay = yield* decodeOverlay({ pointer, edge }, targetPath);
 		if (!isFiniteNumber(maxSteps) || !inRange(maxSteps, 1, Number.MAX_SAFE_INTEGER)) {
 			return Result.err(configError('Invalid maxSteps.', 'Specify a whole number of at least 1.', targetPath));
 		}
@@ -989,6 +1016,7 @@ function decodeConfigFile(text: string, targetPath: string): Result<ResolvedConf
 				configPath: targetPath,
 				connection,
 				defaultScreenshot,
+				...overlay,
 				maxSteps,
 				uploads,
 				downloads
@@ -1196,6 +1224,8 @@ export function normalizePolicy(input: {
 	readonly view?: ViewPolicy;
 	readonly profile: ProfileRequest;
 	readonly defaultScreenshot?: DefaultScreenshot;
+	readonly pointer?: PointerStyle;
+	readonly edge?: EdgeStyle;
 	readonly scripting?: 'Enabled' | 'Withheld';
 	readonly askUser?: 'Enabled' | 'Disabled';
 	readonly accounting?: SessionAccountingPolicy;
@@ -1232,6 +1262,10 @@ export function normalizePolicy(input: {
 				? { _tag: 'Loaded' as const, defaults: configInput.config }
 				: { _tag: 'Explicit' as const, defaults: FILE_DEFAULTS, source: configInput.source };
 		const { defaults } = selection;
+		const overlay = yield* decodeOverlay({
+			pointer: input.pointer ?? defaults.pointer,
+			edge: input.edge ?? defaults.edge
+		});
 		const accounting = input.accounting ?? { _tag: 'Shared', maxSteps: defaults.maxSteps };
 		const accountingPolicy = Object.freeze({ _tag: accounting._tag, maxSteps: accounting.maxSteps });
 		const navigationPolicy = Object.freeze(
@@ -1276,6 +1310,7 @@ export function normalizePolicy(input: {
 		return Result.ok(
 			Object.freeze({
 				...plan,
+				...overlay,
 				source,
 				uploads,
 				downloads,

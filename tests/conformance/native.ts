@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { REF_MESSAGES } from '../../src/core/commands.ts';
 import { requireCutoff } from './cutoff.ts';
 import type { FixtureEvent } from './fixture-lifetime.ts';
-import type { Check } from './registry.ts';
+import type { Check, ScenarioTools } from './registry.ts';
 import { APP_ORIGIN, RefTracker, extractRefsBlock, publishedEpoch } from './scenarios.ts';
 import { click, navigate, navigateTracked, slowNavigation } from './tools.ts';
 
@@ -50,6 +51,23 @@ function assertAppPost(events: readonly FixtureEvent[]) {
 		],
 		'Wrong app POST fields'
 	);
+}
+
+async function waitAfterLoad(
+	command: ScenarioTools['command'],
+	path: string,
+	until: { text: string } | { gone: string }
+) {
+	const reply = await command('act', {
+		steps: [
+			{ action: 'navigate', url: APP_ORIGIN + path },
+			{ action: 'wait', ...until }
+		]
+	});
+	const elapsed = Math.round(reply.browserMs);
+	assert(elapsed >= 1200 && elapsed <= 2500, `Condition wait returned after ${elapsed}ms: ${reply.output}`);
+	const waited = /^\[1\] wait: Text (?:showed|was gone) after (\d+\.\d) s\.$/m.exec(reply.output)?.[1];
+	return { reply, detail: `returned ${elapsed}ms after navigate (wait step ${waited} s)` };
 }
 
 export function defineNative(check: Check): void {
@@ -123,7 +141,7 @@ export function defineNative(check: Check): void {
 		const [head = ''] = findRes.output.split('\n', 1);
 		assert.match(
 			head,
-			/^(?:(?:Found (?:1 match|(?:[2-9]|[1-9]\d+) matches) for "NEEDLE_AT_END_999"(?: \(scrolled to match\))?(?: \(partial scan: page exceeded element limit\))?:)|No matches for "NEEDLE_AT_END_999" \(partial scan: page exceeded element limit\)\.)$/,
+			/^(?:(?:Found (?:1 match|(?:[2-9]|[1-9]\d+) matches) for "NEEDLE_AT_END_999"(?: \(scrolled to match\))?(?: \(partial scan: page still loading or over the element limit\))?:)|No matches for "NEEDLE_AT_END_999" \(partial scan: page still loading or over the element limit\)\.)$/,
 			'Oversized find did not report a match or explicit partial scan'
 		);
 		const dialogRes = await command('read', { mode: 'text', scope: 'dialog' });
@@ -265,5 +283,91 @@ export function defineNative(check: Check): void {
 		const r = await navigate(command, '/iframe-canvas');
 		assertChartAx(r.output);
 		return 'child-frame canvas captured in Accessibility:';
+	});
+
+	check('condition-wait-text-appears', async ({ command }) => {
+		const { reply, detail } = await waitAfterLoad(command, '/wait-appear', { text: 'RECORDS_READY_15' });
+		assert.match(reply.output, /^Text:[^]*RECORDS_READY_15/m, 'Awaited text missing from Text: ' + reply.output);
+		return detail;
+	});
+
+	check('condition-wait-loading-gone', async ({ command }) => {
+		const { reply, detail } = await waitAfterLoad(command, '/wait-loading', { gone: 'Loading' });
+		assert(!reply.output.includes('Loading…'), 'Loading text still shown: ' + reply.output);
+		return detail;
+	});
+
+	check('condition-wait-already-present', async ({ command }) => {
+		await navigate(command, '/wait-present');
+		const reply = await command('act', { steps: [{ action: 'wait', text: 'rows_present_7' }] });
+		const elapsed = Math.round(reply.browserMs);
+		assert(elapsed < 600, `Present text took ${elapsed}ms`);
+		assert.match(reply.output.split('\n')[0] ?? '', /^Text showed after 0\.[0-5] s\.$/);
+		return `present text returned after ${elapsed}ms`;
+	});
+
+	check('condition-wait-hidden-gone', async ({ command }) => {
+		await navigate(command, '/wait-hidden');
+		const reply = await command('act', { steps: [{ action: 'wait', gone: 'SPINNER_HIDDEN' }] });
+		const elapsed = Math.round(reply.browserMs);
+		assert(elapsed < 600, `Hidden text took ${elapsed}ms`);
+		assert.match(reply.output.split('\n')[0] ?? '', /^Text was gone after 0\.[0-5] s\.$/);
+		return `display:none text counted as gone after ${elapsed}ms`;
+	});
+
+	check('condition-wait-spans-redirect', async ({ command }) => {
+		const { reply, detail } = await waitAfterLoad(command, '/wait-redirect', { text: 'REDIRECT_ARRIVED_31' });
+		assert.equal(reply.url, APP_ORIGIN + '/wait-redirect-dest', 'Wrong final url');
+		return detail;
+	});
+
+	check('condition-wait-script-pushback', async ({ command }) => {
+		await navigate(command, '/wait-present');
+		const reply = await command(
+			'script',
+			{ code: "await browser.wait({ text: 'ROWS_PRESENT_7' }); await browser.wait(200); return 'waited';" },
+			{ expectation: { _tag: 'Reported', prefix: 'Script ok (' } }
+		);
+		const [header = '', note] = reply.output.split('\n');
+		assert.match(header, /^Script ok \(2 calls, \d+\.\d{2}s; 1 timed wait \d+\.\d{2}s\)$/);
+		assert.equal(
+			note,
+			'Note: actions auto-settle; timed waits only pace polling. If still loading, use browser.wait({ gone }) or browser.wait({ text }).'
+		);
+		return header;
+	});
+
+	check('condition-wait-dialog-act', async ({ command }) => {
+		await navigate(command, '/wait-dialog');
+		const waited = await command(
+			'act',
+			{ steps: [{ action: 'wait', text: 'NEVER_SHOWN' }] },
+			{ expectation: { _tag: 'Prompt', type: 'alert', message: 'WAIT_INTERRUPT_9' } }
+		);
+		// EDGE_CASE: The answer arrives after the wait's own 10 s deadline.
+		await sleep(10_500);
+		const reply = await command('act', { steps: [{ action: 'dialog', decision: 'accept' }] });
+		assert(reply.output.includes('AFTER_DIALOG_9'), 'Page did not continue: ' + reply.output);
+		return `wait gave way to the alert after ${Math.round(waited.browserMs)}ms; answered 10.5 s later`;
+	});
+
+	check('condition-wait-dialog-script', async ({ command }) => {
+		const reply = await command(
+			'script',
+			{
+				code: `await browser.navigate('${APP_ORIGIN}/wait-dialog');
+					const waited = await browser.wait({ text: 'NEVER_SHOWN' });
+					const answered = await browser.dialog('accept');
+					return [waited.ok, waited.dialog.message, answered.ok];`
+			},
+			{ expectation: { _tag: 'Reported', prefix: 'Script ok (' } }
+		);
+		assert.match(
+			reply.output,
+			/Return:\n\[\s*true,\s*"WAIT_INTERRUPT_9",\s*true\s*\]/,
+			'Script did not answer the dialog: ' + reply.output
+		);
+		assert(reply.output.includes('AFTER_DIALOG_9'), 'Page did not continue: ' + reply.output);
+		return 'script wait returned the dialog, answered it and finished';
 	});
 }

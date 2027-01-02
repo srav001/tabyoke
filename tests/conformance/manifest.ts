@@ -88,7 +88,9 @@ const rows = [
 			bug9-empty-observation-epoch-retention bug10-viewport-resize-preserves-epoch bug11-overflow-clipped-text
 			bug13-14-contents-and-shadow-settle r2-b1-hidden-input-row-no-reuse r3-b10-short-clip-and-find-scrollport
 			r3-b13-late-shadow-mid-wait r3-b14-fourth-child-canvas-ax r2-b10-contents-find
-			r2-b12-zero-area-iframe bug17-child-frame-canvas-ax`
+			r2-b12-zero-area-iframe bug17-child-frame-canvas-ax condition-wait-text-appears condition-wait-loading-gone
+			condition-wait-already-present condition-wait-hidden-gone condition-wait-spans-redirect
+			condition-wait-script-pushback condition-wait-dialog-act condition-wait-dialog-script`
 	),
 	...group(
 		'C',
@@ -97,7 +99,7 @@ const rows = [
 			r2-b7-pagemode-slow-ttfb-click bug16-pagemode-iframe-dependent-form`
 	)
 ];
-assert.equal(rows.length, 80);
+assert.equal(rows.length, 88);
 const ids = new Set<string>();
 for (const { id } of rows) {
 	ids.add(id);

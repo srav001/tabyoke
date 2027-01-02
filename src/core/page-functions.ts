@@ -15,21 +15,6 @@ import type {
 	ScrollTargetResult
 } from './browser-wire.ts';
 
-type CursorMotion = Record<'from' | 'to', { x: number; y: number }> & {
-	click: 'Click' | 'Move';
-	markup: string;
-};
-
-export const cursorMarkup =
-	'<style>' +
-	':host{--agent-glow:#1667d9}@media (prefers-color-scheme: dark){:host{--agent-glow:#6ea8ff}}' +
-	`.cursor{position:fixed;left:0;top:0;width:16px;height:16px;transform-origin:0 0;filter:drop-shadow(0 0 2px var(--agent-glow)) drop-shadow(0 0 8px var(--agent-glow))}` +
-	'.cursor svg{display:block;width:100%;height:100%;overflow:visible;transform-origin:0 0;animation:wiggle 2s ease-in-out infinite alternate}' +
-	'.cursor.moving svg{animation-play-state:paused}' +
-	'@keyframes wiggle{from{rotate:-8deg}to{rotate:8deg}}' +
-	'.ring{position:absolute;left:0;top:0;width:24px;height:24px;border:2px solid var(--agent-glow);border-radius:999px;translate:-50% -50%;opacity:0}' +
-	'@media (prefers-reduced-motion: reduce){.cursor svg{animation:none}}' +
-	`</style><div class="cursor"><div class="ring"></div><svg viewBox="0 0 14 14"><path d="M0 0 14 4.5 7.3 7.8 5 13.4z" fill="#fff" stroke="#fff" stroke-width="2.5" stroke-linejoin="round"/><path d="M0 0 14 4.5 7.3 7.8 5 13.4z" fill="#000" stroke="#000" stroke-width="1" stroke-linejoin="round"/></svg></div>`;
 export function makeBrowserDom() {
 	const visibility = { visibilityProperty: true, opacityProperty: true } as const;
 	const contentVisibility = {
@@ -1428,8 +1413,12 @@ export const pageFunctions = {
 	}): FindInPageResult {
 		const dom: BrowserDom = Object.getOwnPropertyDescriptor(window, Symbol.for('tabyoke.dom-walk'))?.value;
 		const wanted = query.trim().toLowerCase();
-		if (!wanted || wanted.length > 200 || !document.body) return { count: 0, matches: [], scrolled: false };
+		if (!wanted || wanted.length > 200) return { count: 0, matches: [], scrolled: false };
+		if (!document.body) return { count: 0, matches: [], scrolled: false, truncated: true };
 		const body = document.body;
+		function partial(walkTruncated: boolean) {
+			return walkTruncated || document.readyState === 'loading' ? { truncated: true as const } : undefined;
+		}
 		const scroller = document.scrollingElement ?? document.documentElement;
 		const opacityOnly = { opacityProperty: true };
 		function blockOf(element: Element) {
@@ -1649,23 +1638,21 @@ export const pageFunctions = {
 			});
 			return { count, matches, truncated };
 		}
+		if (!scroll && !measure) {
+			let count = 0;
+			const truncated = walkRuns((_block, run, runText) => {
+				if (occurrences(run, runText).length === 0) return false;
+				count = 1;
+				return true;
+			});
+			return { count, matches: [], scrolled: false, ...partial(truncated) };
+		}
 		if (!scroll) {
 			const found = collectMatches();
-			return {
-				count: found.count,
-				matches: found.matches,
-				scrolled: false,
-				...(found.truncated ? { truncated: true as const } : undefined)
-			};
+			return { count: found.count, matches: found.matches, scrolled: false, ...partial(found.truncated) };
 		}
 		const { target, truncated } = findScrollTarget();
-		if (!target)
-			return {
-				count: 0,
-				matches: [],
-				scrolled: false,
-				...(truncated ? { truncated: true as const } : undefined)
-			};
+		if (!target) return { count: 0, matches: [], scrolled: false, ...partial(truncated) };
 		target.scrollIntoView({ behavior: 'instant', block: 'center' });
 		for (
 			let frame = dom.enclosingFrame(target.ownerDocument);
@@ -1673,15 +1660,9 @@ export const pageFunctions = {
 			frame = dom.enclosingFrame(frame.ownerDocument)
 		)
 			frame.scrollIntoView({ behavior: 'instant', block: 'center' });
-		if (!measure)
-			return { count: 0, matches: [], scrolled: true, ...(truncated ? { truncated: true as const } : undefined) };
+		if (!measure) return { count: 0, matches: [], scrolled: true, ...partial(truncated) };
 		const after = collectMatches();
-		return {
-			count: after.count,
-			matches: after.matches,
-			scrolled: true,
-			...(after.truncated ? { truncated: true as const } : undefined)
-		};
+		return { count: after.count, matches: after.matches, scrolled: true, ...partial(after.truncated) };
 	},
 	scrollToText: function (text: string) {
 		const find: typeof pageFunctions.findInPage | undefined = Object.getOwnPropertyDescriptor(
@@ -1790,49 +1771,6 @@ export const pageFunctions = {
 			return { _tag: 'Unavailable' };
 		dom.scrollableAncestor(element, deltaX, deltaY).scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
 		return { _tag: 'Scrolled' };
-	},
-	agentPointer: function ({ from, to, click, markup }: CursorMotion) {
-		let host = document.querySelector<HTMLElement>('tabyoke-agent[data-tabyoke-agent]');
-		if (!host) {
-			host = document.createElement('tabyoke-agent');
-			host.setAttribute('data-tabyoke-agent', '');
-			host.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none';
-			host.attachShadow({ mode: 'open' }).innerHTML = markup;
-			(document.body ?? document.documentElement).append(host);
-		}
-		host.style.display = 'block';
-		const cursor = host.shadowRoot?.querySelector<HTMLElement>('.cursor');
-		if (!cursor) return 0;
-		const glyph = click === 'Click' ? cursor.querySelector('svg') : null;
-		const ring = click === 'Click' ? cursor.querySelector('.ring') : null;
-		const dx = to.x - from.x;
-		const dy = to.y - from.y;
-		for (const glide of cursor.getAnimations()) glide.cancel();
-		cursor.style.translate = to.x + 'px ' + to.y + 'px';
-		const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-		const length = reduced ? 0 : Math.hypot(dx, dy);
-		function finish() {
-			cursor?.classList.remove('moving');
-			const easing = 'ease-in-out';
-			glyph?.animate({ scale: [1, 0.8, 1] }, { duration: reduced ? 0 : 220, easing });
-			ring?.animate({ opacity: [0.6, 0], scale: [0.3, 1.6] }, { duration: reduced ? 0 : 420, easing });
-		}
-		if (length) {
-			const duration = Math.min(1000, Math.max(300, 150 + 120 * Math.log2(length / 24 + 1)));
-			const bend = Math.min(0.12, 60 / length) * (dx > 0 ? -1 : 1);
-			const frames = Array.from({ length: 25 }, (_, i) => {
-				const t = i / 24;
-				const eased = t ** 3 * (10 - 15 * t + 6 * t * t);
-				const curve = 2 * (1 - eased) * eased * bend;
-				return { translate: `${from.x + dx * eased - dy * curve}px ${from.y + dy * eased + dx * curve}px` };
-			});
-			cursor.classList.add('moving');
-			const animation = cursor.animate(frames, { duration, easing: 'linear' });
-			animation.onfinish = finish;
-			return duration;
-		}
-		finish();
-		return 0;
 	}
 };
 

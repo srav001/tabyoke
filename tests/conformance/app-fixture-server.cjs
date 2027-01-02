@@ -9,6 +9,24 @@ function html(title, body, script = '') {
 }
 
 const pages = {
+	'/wait-appear': html(
+		'Wait Report',
+		'',
+		"setTimeout(() => { document.getElementById('out').textContent = 'RECORDS_READY_15'; }, 1500);"
+	),
+	'/wait-loading': html(
+		'Wait Report',
+		'<p id="busy">Loading…</p>',
+		"setTimeout(() => { document.getElementById('busy').remove(); }, 1500);"
+	),
+	'/wait-dialog': html(
+		'Wait Report',
+		'',
+		"setTimeout(() => { alert('WAIT_INTERRUPT_9'); document.getElementById('out').textContent = 'AFTER_DIALOG_9'; }, 2000);"
+	),
+	'/wait-present': html('Wait Report', '<p>ROWS_PRESENT_7</p>'),
+	'/wait-hidden': html('Wait Report', '<p>VISIBLE_ROWS</p><p style="display:none">SPINNER_HIDDEN</p>'),
+	'/wait-redirect': html('Wait Report', '', "setTimeout(() => { location.href = '/wait-redirect-dest'; }, 1000);"),
 	'/virtual-table': html(
 		'Virtual Table',
 		`
@@ -317,6 +335,11 @@ function makeHandler(originLabel) {
 					'fetch("/slow-nav-data").then((r) => r.text()).then((t) => { document.getElementById("out").textContent = t; });'
 				)
 			);
+			return;
+		}
+		if (p === '/wait-redirect-dest') {
+			await sleep(500);
+			sendHtml(res, html('Wait Arrived', '<p>REDIRECT_ARRIVED_31</p>'));
 			return;
 		}
 		if (p === '/slow-nav-data') {

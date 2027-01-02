@@ -93,7 +93,7 @@ const descriptors = runInNewContext(
 		removeEventListener() {}
 	}
 );
-assert.deepEqual([pageIds.length, helperIds.length, descriptors.length], [14, 12, 8], 'Injection inventory');
+assert.deepEqual([pageIds.length, helperIds.length, descriptors.length], [13, 13, 8], 'Injection inventory');
 
 const native = guarded(
 	'tabyoke.installed',
@@ -173,7 +173,6 @@ generated.push(
 }`,
 	record('RENDERER_HELPERS_SOURCE', helperId, helperIds),
 	record('pageFunctionsSource', pageId, pageIds),
-	`export const cursorMarkup: string = ${JSON.stringify(page.cursorMarkup)};`,
 	`export const LONG_POLL_CUTOFF_MS = ${LONG_POLL_CUTOFF_MS};`,
 	`export const changesDocument: (op: ${pageId}, args: readonly unknown[]) => boolean = ${classifier};`,
 	`export const refLabels: (rawName: string, rawRow: string) => { name: string; row: string } | undefined = ${page.refLabels.toString()};`,

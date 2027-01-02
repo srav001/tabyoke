@@ -16,6 +16,7 @@ import type {
 import {
 	BROWSER_MAX_CONTENT_OUTPUT_BYTES,
 	LEASE_RETIRE_TIMEOUT_MS,
+	NAVIGATION_RESPONSE_TIMEOUT_MS,
 	WRITE_LONG_DEADLINE_MS
 } from '../../src/core/constants.ts';
 import { createWriteGate } from '../../src/core/control.ts';
@@ -48,7 +49,8 @@ import {
 	CleanupFailedError,
 	PageCrashedError,
 	PageHiddenError,
-	NONE_CLEANUP
+	NONE_CLEANUP,
+	driverFailure
 } from '../../src/core/errors.ts';
 import { extractCleanupFailure } from '../../src/core/errors.ts';
 import type { DriverError } from '../../src/core/errors.ts';
@@ -81,12 +83,13 @@ import type {
 	JobClaim,
 	OwnerId,
 	PeerId,
+	PromptId,
 	RemoteGrant
 } from '../../src/core/session-machine.ts';
 import { grantStatus, initialSession, verifyGrant } from '../../src/core/session-machine.ts';
 import { EMPTY_ACTIVITY } from '../../src/core/settle.ts';
 import type { Activity } from '../../src/core/settle.ts';
-import { createStateCell } from '../../src/core/signal.ts';
+import { asSignal, createStateCell } from '../../src/core/signal.ts';
 import { createReadGate, extractAxItems, formatDownloadsReply } from '../../src/shared/browser-semantics.ts';
 import type { AxFrameResult } from '../../src/shared/browser-semantics.ts';
 import { browserDriver, documentDriver, fixtureDocument, unexpected } from '../fixtures/core.ts';
@@ -242,7 +245,7 @@ function fixtureLease(grant: DocumentGrant, extra: Partial<DocumentDriver> = {})
 			return Result.ok();
 		}
 	};
-	return { lease, counts, publication };
+	return { lease, counts, publication, activity };
 }
 
 function appSpec(app: number, publicOrigin = 'http://app.local') {
@@ -430,6 +433,108 @@ function adopting(h: ReturnType<typeof fixturePage>, grant: RemoteGrant): void {
 function deferLease() {
 	return Promise.withResolvers<Result<DocumentLease, DriverError>>();
 }
+
+test('the agent overlay shows while the agent drives a document and is removed while a person or a close does', async function () {
+	const h = fixturePage();
+	function overlaid(grant: number, contextId = 'native') {
+		const shown: string[] = [];
+		const { lease } = fixtureLease(
+			{ _tag: 'Native', grantId: grant, contextId },
+			{
+				agentOverlay: {
+					_tag: 'Available',
+					operations: {
+						async show(visibility) {
+							shown.push(visibility);
+							return Result.ok();
+						}
+					}
+				}
+			}
+		);
+		return { lease, shown };
+	}
+	function steer(steering: ControlSnapshot['steering']) {
+		h.control.set({ ...h.control.get(), steering });
+	}
+	const first = overlaid(1);
+	await h.install(first.lease, 1);
+	expect(first.shown).toEqual(['Shown']);
+	steer('handoff');
+	steer('person');
+	steer('handoff');
+	steer('agent');
+	expect(first.shown).toEqual(['Shown', 'Hidden', 'Shown']);
+	const navigated = overlaid(2);
+	await h.install(navigated.lease, 2);
+	expect([first.shown.length, navigated.shown]).toEqual([3, ['Shown']]);
+	const otherTab = overlaid(3, 'other');
+	await h.install(otherTab.lease, 3);
+	expect([navigated.shown, otherTab.shown]).toEqual([['Shown', 'Hidden'], ['Shown']]);
+	h.control.set({ ...h.control.get(), phase: { _tag: 'Closing', reason: 'test' } });
+	expect(otherTab.shown).toEqual(['Shown', 'Hidden']);
+	await h.root.close();
+});
+
+test('the agent overlay is never removed where it was not shown, is shown again after a failure, and a close waits briefly for its removal', async function () {
+	const h = fixturePage();
+	const sent: string[] = [];
+	let shows = 0;
+	const { lease } = fixtureLease(nativeGrant(1), {
+		agentOverlay: {
+			_tag: 'Available',
+			operations: {
+				show(visibility) {
+					sent.push(visibility);
+					if (visibility === 'Hidden') {
+						return new Promise(() => {});
+					}
+					shows++;
+					return Promise.resolve(shows === 1 ? Result.err(refusedError('Not yet.')) : Result.ok());
+				}
+			}
+		}
+	});
+	function steer(steering: ControlSnapshot['steering']) {
+		h.control.set({ ...h.control.get(), steering });
+	}
+	steer('person');
+	await h.install(lease, 1);
+	expect(sent).toEqual([]);
+	steer('agent');
+	await nextImmediate();
+	h.control.set({ ...h.control.get(), visibilityVersion: 1 });
+	await nextImmediate();
+	h.control.set({ ...h.control.get(), visibilityVersion: 2 });
+	expect(sent).toEqual(['Shown', 'Shown']);
+	const started = performance.now();
+	await h.root.close();
+	const waited = performance.now() - started;
+	expect(sent).toEqual(['Shown', 'Shown', 'Hidden']);
+	expect(waited).toBeGreaterThanOrEqual(450);
+	expect(waited).toBeLessThan(2000);
+});
+
+test('an agent overlay whose draw reported a failure is still removed', async function () {
+	const h = fixturePage();
+	const sent: string[] = [];
+	const { lease } = fixtureLease(nativeGrant(1), {
+		agentOverlay: {
+			_tag: 'Available',
+			operations: {
+				async show(visibility) {
+					sent.push(visibility);
+					return visibility === 'Shown' ? Result.err(refusedError('The reply was lost.')) : Result.ok();
+				}
+			}
+		}
+	});
+	await h.install(lease, 1);
+	await nextImmediate();
+	h.control.set({ ...h.control.get(), steering: 'person' });
+	expect(sent).toEqual(['Shown', 'Hidden']);
+	await h.root.close();
+});
 
 test('page-atomic-remote-install', async function () {
 	const h = fixturePage();
@@ -1652,6 +1757,14 @@ test('page-selected-ax-failed-frame-quota', async function () {
 	expect(timedOut.state).not.toContain('button ');
 });
 
+test('an accessibility capture of a replaced document falls back to the digest', async function () {
+	const h = fixturePage();
+	const capture = vi.fn(async () => Result.err(driverFailure(new Error('Inspected target navigated or closed'))));
+	await h.install(axLease(capture).lease);
+	expect((await h.page.capture({ _tag: 'IntermediateObserve' }, none)).isOk()).toBe(true);
+	expect(capture).toHaveBeenCalledOnce();
+});
+
 test.each(['on-time', 'late'] as const)(
 	'page-download-completion-claims-before-timeout-and-close (%s)',
 	async function (releaseTiming) {
@@ -2466,6 +2579,14 @@ test('page-upload-release-preserves-a-rejected-write-and-releases-once', async f
 	expect(release).toHaveBeenCalledTimes(1);
 });
 
+test('a page digest that lost its document gives an unmeasured observation', async function () {
+	const h = fixturePage();
+	const evaluate = vi.fn(async () => Result.err(driverFailure(new Error('Execution context was destroyed'))));
+	await h.install(fixtureLease(nativeGrant(1), { evaluate, image: testImage }).lease);
+	const capture = await h.page.capture({ _tag: 'IntermediateObserve' }, none);
+	expect(capture.unwrap()).toMatchObject({ state: 'Page state unavailable.' });
+});
+
 test('page-capture-does-not-retry-without-document-supersession', async function () {
 	const h = fixturePage();
 	const evaluate = vi.fn(async () => Result.err(pageChangedError()));
@@ -2797,12 +2918,18 @@ test('page-releases-input-when-cancelled-during-preparation', async function () 
 
 const PENDING_LOAD = { ...EMPTY_ACTIVITY, navigation: 'Provisional' } as const;
 
-function pendingLoad(grant: DocumentGrant, stopNavigation: DocumentDriver['stopNavigation']) {
+type StopLoad = () => Promise<Result<void, DriverError>>;
+
+function stoppable(stop: StopLoad): DocumentDriver['navigationStop'] {
+	return { _tag: 'Available', operations: { stop } };
+}
+
+function pendingLoad(grant: DocumentGrant, navigationStop: DocumentDriver['navigationStop']) {
 	const activity = createStateCell<Activity>(PENDING_LOAD);
 	return fixtureLease(grant, {
 		activityNow: () => activity.get(),
 		subscribeActivity: (listener) => activity.subscribe(listener),
-		stopNavigation
+		navigationStop
 	}).lease;
 }
 
@@ -2812,7 +2939,10 @@ test('page-navigation-watch-arms-one-limit-for-a-replacement-that-is-already-loa
 	useFakeTimers();
 	const release = h.page.watchNavigation(new AbortController().signal);
 	await h.install(
-		pendingLoad(nativeGrant(2), async () => Result.ok()),
+		pendingLoad(
+			nativeGrant(2),
+			stoppable(async () => Result.ok())
+		),
 		2
 	);
 	expect(vi.getTimerCount()).toBe(1);
@@ -2823,17 +2953,95 @@ test('page-navigation-watch-arms-one-limit-for-a-replacement-that-is-already-loa
 test('page-navigation-watch-stops-a-pending-load-for-an-already-cancelled-job', async function () {
 	const h = fixturePage();
 	const stop = vi.fn(async () => Result.ok());
-	await h.install(pendingLoad(nativeGrant(1), stop));
+	await h.install(pendingLoad(nativeGrant(1), stoppable(stop)));
 	useFakeTimers();
 	h.page.watchNavigation(AbortSignal.abort('cancelled'));
 	expect(stop).toHaveBeenCalledTimes(1);
 	expect(vi.getTimerCount()).toBe(0);
 });
 
+test('page-navigation-watch-counts-only-the-loads-it-stops-for-no-response', async function () {
+	const h = fixturePage();
+	const stop = vi.fn(async () => Result.ok());
+	await h.install(pendingLoad(nativeGrant(1), stoppable(stop)));
+	useFakeTimers();
+
+	h.page.watchNavigation(AbortSignal.abort('cancelled'));
+	const cancel = new AbortController();
+	h.page.watchNavigation(cancel.signal);
+	cancel.abort('cancelled');
+	h.page.watchNavigation(new AbortController().signal)();
+	await vi.advanceTimersByTimeAsync(NAVIGATION_RESPONSE_TIMEOUT_MS);
+	expect([stop.mock.calls.length, h.page.stoppedLoads()]).toEqual([2, 0]);
+
+	const release = h.page.watchNavigation(new AbortController().signal);
+	await vi.advanceTimersByTimeAsync(NAVIGATION_RESPONSE_TIMEOUT_MS);
+	expect([stop.mock.calls.length, h.page.stoppedLoads()]).toEqual([3, 1]);
+	release();
+});
+
+test('page-navigation-watch-does-not-count-a-load-that-commits', async function () {
+	const h = fixturePage();
+	const activity = createStateCell<Activity>(PENDING_LOAD);
+	const stop = vi.fn(async () => Result.ok());
+	await h.install(
+		fixtureLease(nativeGrant(1), {
+			activityNow: () => activity.get(),
+			subscribeActivity: (listener) => activity.subscribe(listener),
+			navigationStop: stoppable(stop)
+		}).lease
+	);
+	useFakeTimers();
+	const release = h.page.watchNavigation(new AbortController().signal);
+	activity.set(EMPTY_ACTIVITY);
+	await vi.advanceTimersByTimeAsync(NAVIGATION_RESPONSE_TIMEOUT_MS);
+	expect([stop.mock.calls.length, h.page.stoppedLoads()]).toEqual([0, 0]);
+	release();
+});
+
+test('page-navigation-watch-leaves-a-load-it-cannot-stop-alone', async function () {
+	const h = fixturePage();
+	await h.install(pendingLoad(nativeGrant(1), { _tag: 'Unsupported' }));
+	useFakeTimers();
+	h.page.watchNavigation(AbortSignal.abort('cancelled'));
+	const release = h.page.watchNavigation(new AbortController().signal);
+	expect(vi.getTimerCount()).toBe(0);
+	await vi.advanceTimersByTimeAsync(NAVIGATION_RESPONSE_TIMEOUT_MS);
+	expect(h.page.stoppedLoads()).toBe(0);
+	release();
+});
+
+test('page-navigation-watch-counts-a-load-a-failed-travel-left-once', async function () {
+	const h = fixturePage();
+	const activity = createStateCell<Activity>(EMPTY_ACTIVITY);
+	const stop = vi.fn(async () => Result.ok());
+	await h.install(
+		fixtureLease(nativeGrant(1), {
+			activityNow: () => activity.get(),
+			subscribeActivity: (listener) => activity.subscribe(listener),
+			navigationStop: stoppable(stop),
+			prepareMutation: receiptPreparation(() => ({
+				cause: refusedError('Timeout'),
+				disposition: { _tag: 'Uncertain', units: { _tag: 'Single' } },
+				cleanup: NONE_CLEANUP
+			}))
+		}).lease
+	);
+	useFakeTimers();
+	const release = h.page.watchNavigation(new AbortController().signal);
+	activity.set(PENDING_LOAD);
+	expect((await h.page.navigate({ _tag: 'Reload' }, realGate(h.page), navUnit)).isErr()).toBe(true);
+	await vi.advanceTimersByTimeAsync(NAVIGATION_RESPONSE_TIMEOUT_MS);
+	expect(h.page.stoppedLoads()).toBe(0);
+	await vi.advanceTimersByTimeAsync(2 * NAVIGATION_RESPONSE_TIMEOUT_MS);
+	expect([stop.mock.calls.length, h.page.stoppedLoads()]).toEqual([1, 1]);
+	release();
+});
+
 test('page-retirement-does-not-wait-for-a-stop-that-never-returns', async function () {
 	const h = fixturePage();
 	const never = new Promise<Result<void, DriverError>>(() => {});
-	const fake = fixtureLease(nativeGrant(1), { stopNavigation: () => never });
+	const fake = fixtureLease(nativeGrant(1), { navigationStop: stoppable(() => never) });
 	const target = await h.install(fake.lease);
 	useFakeTimers();
 	const retired = h.page.retireLease(target);
@@ -2953,4 +3161,256 @@ test('native travel outside a watched load keeps the write deadline', async func
 	await vi.advanceTimersByTimeAsync(navUnit.deadlineMs);
 	const result = await navigating;
 	expect(result.isErr() && result.error.message).toBe('The browser write timed out after submission.');
+});
+
+type ShownPoll = 'Absent' | 'Present' | 'Partial' | 'PartialMatch' | 'Replaced' | 'Destroyed' | 'Broken';
+const PARTIAL = '(partial scan: page still loading or over the element limit).';
+const PARTIAL_SHOWN = `Waited 10 s: the text did not show ${PARTIAL}`;
+const PARTIAL_GONE = `Waited 10 s: could not confirm the text is gone ${PARTIAL}`;
+
+async function textWait(poll: (call: number) => ShownPoll, answered: Promise<void> = Promise.resolve()) {
+	useFakeTimers();
+	const h = fixturePage();
+	const queries: EvaluatorArgs<EvaluatorOp>[] = [];
+	async function find(_op: EvaluatorOp, args: EvaluatorArgs<EvaluatorOp>) {
+		queries.push(args);
+		const outcome = poll(queries.length);
+		await answered;
+		switch (outcome) {
+			case 'Absent':
+			case 'Present':
+				return Result.ok({ count: outcome === 'Present' ? 1 : 0, matches: [], scrolled: false });
+			case 'Partial':
+			case 'PartialMatch':
+				return Result.ok({
+					count: outcome === 'PartialMatch' ? 1 : 0,
+					matches: [],
+					scrolled: false,
+					truncated: true as const
+				});
+			case 'Replaced':
+				return Result.err(pageChangedError());
+			case 'Destroyed':
+				return Result.err(driverFailure(new Error('page.evaluate: Execution context was destroyed')));
+			case 'Broken':
+				return Result.err(refusedError('The renderer broke.'));
+		}
+	}
+	// SAFETY: waitForText only evaluates findInPage, whose reply this is.
+	const fake = fixtureLease(nativeGrant(1), { evaluate: find as DocumentDriver['evaluate'] });
+	await h.install(fake.lease);
+	return { h, queries, activity: fake.activity };
+}
+
+function prompted(h: ReturnType<typeof fixturePage>): void {
+	const prompt = {
+		// SAFETY: Synthetic prompt identity.
+		id: 1 as PromptId,
+		generation: testDocId(1),
+		kind: 'alert',
+		message: 'Saved',
+		defaultValue: '',
+		address: ''
+	} as const;
+	h.control.set({ ...h.control.get(), prompt: { _tag: 'Open', by: 'agent', prompt } });
+}
+
+test('waitForText returns at once when the condition already holds', async () => {
+	const { h, queries } = await textWait(() => 'Present');
+	const shown = await h.page.waitForText({ _tag: 'Shown', text: 'Done' }, none);
+	expect(shown.unwrap()).toEqual({ _tag: 'Already', waitedMs: 0 });
+	expect(queries).toEqual([[{ query: 'Done', scroll: false, measure: false }]]);
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+test.each([
+	['Shown', 'Absent', 'Present'],
+	['Gone', 'Present', 'Absent']
+] as const)('waitForText polls every 100 ms until the text is %s', async (_tag, before, after) => {
+	const { h, queries } = await textWait((call) => (call > 3 ? after : before));
+	const finished = vi.fn();
+	const waiting = h.page.waitForText({ _tag, text: 'Done' }, none);
+	void waiting.then(finished);
+	await vi.advanceTimersByTimeAsync(299);
+	expect(finished).not.toHaveBeenCalled();
+	await vi.advanceTimersByTimeAsync(1);
+	expect((await waiting).unwrap()).toEqual({ _tag: 'Met', waitedMs: 300 });
+	expect(queries).toHaveLength(4);
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+test.each([
+	['Shown', 'Absent', 'Waited 10 s: the text did not show.'],
+	['Gone', 'Present', 'Waited 10 s: the text is still there.']
+] as const)('waitForText times out after 10 s when the text is never %s', async (_tag, never, message) => {
+	const { h, queries } = await textWait(() => never);
+	const finished = vi.fn();
+	const waiting = h.page.waitForText({ _tag, text: 'Done' }, none);
+	void waiting.then(finished);
+	await vi.advanceTimersByTimeAsync(9_999);
+	expect(finished).not.toHaveBeenCalled();
+	await vi.advanceTimersByTimeAsync(1);
+	expect(await waiting).toMatchObject({ error: { _tag: 'Refused', message } });
+	expect(queries).toHaveLength(101);
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+test('waitForText stops its pause timer when the caller aborts', async () => {
+	const { h, queries } = await textWait(() => 'Absent');
+	const caller = new AbortController();
+	const waiting = h.page.waitForText({ _tag: 'Shown', text: 'Done' }, asSignal(caller.signal));
+	await vi.advanceTimersByTimeAsync(50);
+	expect(vi.getTimerCount()).toBe(1);
+	caller.abort('turn ended');
+	expect(await waiting).toMatchObject({ error: { _tag: 'Aborted', reason: 'turn ended' } });
+	expect(queries).toHaveLength(1);
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+test('waitForText keeps waiting while the document is being replaced', async () => {
+	const polls = ['Replaced', 'Destroyed', 'Present'] as const;
+	const { h, queries } = await textWait((call) => polls[call - 1] ?? 'Present');
+	const waiting = h.page.waitForText({ _tag: 'Shown', text: 'Done' }, none);
+	await vi.advanceTimersByTimeAsync(200);
+	expect((await waiting).unwrap()).toEqual({ _tag: 'Met', waitedMs: 200 });
+	expect(queries).toHaveLength(3);
+});
+
+test('waitForText returns any other read failure', async () => {
+	const { h } = await textWait(() => 'Broken');
+	expect(await h.page.waitForText({ _tag: 'Shown', text: 'Done' }, none)).toMatchObject({
+		error: { _tag: 'Refused', message: 'The renderer broke.' }
+	});
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+test('waitForText does not read while a navigation holds the document', async () => {
+	const { h, queries, activity } = await textWait(() => 'Present');
+	activity.set({ ...EMPTY_ACTIVITY, navigation: 'Provisional' });
+	const finished = vi.fn();
+	const waiting = h.page.waitForText({ _tag: 'Shown', text: 'Done' }, none);
+	void waiting.then(finished);
+	await vi.advanceTimersByTimeAsync(5_000);
+	expect(queries).toHaveLength(0);
+	expect(finished).not.toHaveBeenCalled();
+	activity.set(EMPTY_ACTIVITY);
+	await vi.advanceTimersByTimeAsync(100);
+	expect((await waiting).unwrap()).toEqual({ _tag: 'Met', waitedMs: 5_100 });
+	expect(queries).toHaveLength(1);
+
+	activity.set({ ...EMPTY_ACTIVITY, navigation: 'Provisional' });
+	const held = h.page.waitForText({ _tag: 'Shown', text: 'Done' }, none);
+	await vi.advanceTimersByTimeAsync(10_000);
+	expect(await held).toMatchObject({ error: { message: PARTIAL_SHOWN } });
+	expect(queries).toHaveLength(1);
+});
+
+test('waitForText lets a held read answer after the deadline instead of aborting it', async () => {
+	const answer = Promise.withResolvers<void>();
+	const { h, queries } = await textWait(() => 'Present', answer.promise);
+	const finished = vi.fn();
+	const waiting = h.page.waitForText({ _tag: 'Shown', text: 'Done' }, none);
+	void waiting.then(finished);
+	await vi.advanceTimersByTimeAsync(30_000);
+	expect(finished).not.toHaveBeenCalled();
+	answer.resolve();
+	expect((await waiting).unwrap()).toEqual({ _tag: 'Already', waitedMs: 30_000 });
+	expect(queries).toHaveLength(1);
+});
+
+test('waitForText takes an incomplete scan as a match but never as gone', async () => {
+	const shown = await textWait(() => 'PartialMatch');
+	expect((await shown.h.page.waitForText({ _tag: 'Shown', text: 'Done' }, none)).unwrap()).toMatchObject({
+		_tag: 'Already'
+	});
+	const { h, queries } = await textWait((call) => (call > 3 ? 'Absent' : 'Partial'));
+	const gone = h.page.waitForText({ _tag: 'Gone', text: 'Done' }, none);
+	await vi.advanceTimersByTimeAsync(300);
+	expect((await gone).unwrap()).toEqual({ _tag: 'Met', waitedMs: 300 });
+	expect(queries).toHaveLength(4);
+});
+
+test('waitForText stops polling when a dialog opens', async () => {
+	const { h, queries } = await textWait(() => 'Absent');
+	const waiting = h.page.waitForText({ _tag: 'Shown', text: 'Done' }, none);
+	await vi.advanceTimersByTimeAsync(250);
+	prompted(h);
+	expect((await waiting).unwrap()).toEqual({ _tag: 'Dialog' });
+	expect(queries).toHaveLength(3);
+	expect(vi.getTimerCount()).toBe(0);
+	expect((await h.page.waitForText({ _tag: 'Gone', text: 'Done' }, none)).unwrap()).toEqual({ _tag: 'Dialog' });
+	expect(queries).toHaveLength(3);
+});
+
+test('waitForText ends for a dialog that held its read, even when answered long after', async () => {
+	const answer = Promise.withResolvers<void>();
+	const { h } = await textWait(() => 'Absent', answer.promise);
+	const waiting = h.page.waitForText({ _tag: 'Shown', text: 'Done' }, none);
+	await vi.advanceTimersByTimeAsync(50);
+	prompted(h);
+	await vi.advanceTimersByTimeAsync(30_000);
+	h.control.set({ ...h.control.get(), prompt: { _tag: 'None' } });
+	answer.resolve();
+	expect((await waiting).unwrap()).toEqual({ _tag: 'Dialog' });
+});
+
+function startingPage() {
+	useFakeTimers();
+	const h = fixturePage();
+	const acquired = deferLease();
+	onTestFinished(() => acquired.resolve(Result.ok(fixtureLease(nativeGrant(1)).lease)));
+	h.selection.set({
+		_tag: 'Selected',
+		selectionId: 1,
+		generation: testDocId(1),
+		grant: nativeGrant(1),
+		acquire: () => acquired.promise
+	});
+	return { h, acquired };
+}
+
+test('waitForText gives up on a document that never arrives after 10 s', async () => {
+	const { h } = startingPage();
+	const finished = vi.fn();
+	const waiting = h.page.waitForText({ _tag: 'Gone', text: 'Done' }, none);
+	void waiting.then(finished);
+	await vi.advanceTimersByTimeAsync(9_999);
+	expect(finished).not.toHaveBeenCalled();
+	await vi.advanceTimersByTimeAsync(1);
+	expect(await waiting).toMatchObject({ error: { message: PARTIAL_GONE } });
+});
+
+test.each([
+	['Shown', PARTIAL_SHOWN],
+	['Gone', PARTIAL_GONE]
+] as const)('waitForText %s says so when it times out on a partial scan', async (_tag, message) => {
+	const { h } = await textWait(() => 'Partial');
+	const waiting = h.page.waitForText({ _tag, text: 'Done' }, none);
+	await vi.advanceTimersByTimeAsync(10_000);
+	expect(await waiting).toMatchObject({ error: { _tag: 'Refused', message } });
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+test('waitForText returns the caller abort at once while the document is starting', async () => {
+	const { h } = startingPage();
+	const caller = new AbortController();
+	const finished = vi.fn();
+	const waiting = h.page.waitForText({ _tag: 'Gone', text: 'Done' }, asSignal(caller.signal));
+	void waiting.then(finished);
+	await vi.advanceTimersByTimeAsync(50);
+	caller.abort('turn ended');
+	await vi.advanceTimersByTimeAsync(0);
+	expect(finished).toHaveBeenCalled();
+	expect(await waiting).toMatchObject({ error: { _tag: 'Aborted', reason: 'turn ended' } });
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+test('waitForText counts a document that arrives during the wait as met, not already there', async () => {
+	const { h, acquired } = startingPage();
+	const waiting = h.page.waitForText({ _tag: 'Shown', text: 'Done' }, none);
+	await vi.advanceTimersByTimeAsync(500);
+	// SAFETY: waitForText only evaluates findInPage, whose reply this is.
+	const evaluate = (async () => Result.ok({ count: 1, matches: [], scrolled: false })) as DocumentDriver['evaluate'];
+	acquired.resolve(Result.ok(fixtureLease(nativeGrant(1), { evaluate }).lease));
+	expect((await waiting).unwrap()).toEqual({ _tag: 'Met', waitedMs: 500 });
 });

@@ -17,7 +17,6 @@ export type PointerAction =
 export {
 	browserInitBootstrapSource,
 	changesDocument,
-	cursorMarkup,
 	findFormOptionSource,
 	LONG_POLL_CUTOFF_MS,
 	pageFunctionsSource

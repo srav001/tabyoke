@@ -30,7 +30,7 @@ export interface DocumentContext {
 
 const JPEG = { format: 'jpeg', quality: 80 } as const;
 
-function readPort(tab: Tab): ReadPort {
+function readPort(tab: Tab, concealment: ReadPort['concealment']): ReadPort {
 	return {
 		tab,
 		instrumentation: Result.ok(),
@@ -60,6 +60,7 @@ function readPort(tab: Tab): ReadPort {
 			return (await tab.call(BROWSER_ROUTE, 'Storage.getCookies')).andThen(decodeCookies);
 		},
 		hover: (point: Point, cancel: WaitCancel) => readCursorIcon(tab, point, cancel),
+		concealment,
 		async capture(clip, wanted): Promise<Result<Uint8Array, DriverError>> {
 			let params: JsonRecord = JPEG;
 			if (clip._tag !== 'None') {
@@ -88,8 +89,8 @@ export function documentDriver(
 	lease: DocumentContext['lease'],
 	owners: ReturnType<typeof mutationOwners>
 ): DocumentDriver {
-	const port = readPort(tab);
-	const { ready, read, members } = documentReads(port, scope, capabilities, authority);
+	const port = readPort(tab, owners.input.concealment);
+	const { ready, read, screenshot, members } = documentReads(port, scope, capabilities, authority);
 
 	// EDGE_CASE: Chromium cannot stop a capture, so the deadline ends only this wait.
 	async function image(clip: Parameters<DocumentDriver['image']>[0], cancel: WaitCancel) {
@@ -98,7 +99,7 @@ export function documentDriver(
 		const shot = await unlessCancelled(
 			wait,
 			'Read',
-			read(cancel, () => port.capture(clip, wait))
+			read(cancel, (scoped) => screenshot(clip, wait, scoped))
 		);
 		return shot.isErr() && expiry.aborted
 			? Result.err(refusedError(`page.screenshot: Timeout ${SCREENSHOT_TIMEOUT_MS}ms exceeded.`))
@@ -109,6 +110,7 @@ export function documentDriver(
 		...members,
 		image,
 		screencast: { _tag: 'Available', operations: createCastBridge(tab.castPage) },
+		navigationStop: { _tag: 'Available', operations: { stop: tab.stopNavigation } },
 		...documentMutations(
 			{ tab, scope, capabilities, authority: { ...authority, current: ready }, lease, read },
 			owners

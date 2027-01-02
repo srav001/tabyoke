@@ -14,6 +14,7 @@ import {
 	commandFailed,
 	ConfigError,
 	ConnectionFailedError,
+	driverFailure,
 	emptyCommandProgress,
 	errorMessage,
 	extractCleanupFailure,
@@ -198,4 +199,23 @@ test('cleanup helpers preserve failure order and normalize thrown causes', () =>
 			]
 		}
 	});
+});
+
+test.each([
+	'Cannot find context with specified id',
+	'Cannot find object with id',
+	'cdpSession.send: Protocol error (Runtime.evaluate): uniqueContextId not found',
+	'Inspected target navigated or closed',
+	'page.evaluate: Execution context was destroyed, most likely because of a navigation.',
+	'frame.evaluate: Frame was detached'
+])('a driver failure that only reports a replaced document is marked DocumentReplaced: %s', (message) => {
+	const failure = driverFailure(new Error(message));
+	const expected = { _tag: 'Refused', reason: 'DocumentReplaced', message: PAGE_CHANGED_MESSAGE };
+	expect(failure).toMatchObject(expected);
+	expect(transformErrorText(failure, String, { errors: new WeakSet(), again: String })).toMatchObject(expected);
+});
+
+test('any other driver failure is refused with its message and cause', () => {
+	const cause = new Error('page.evaluate: Target page, context or browser has been closed');
+	expect(driverFailure(cause)).toMatchObject({ _tag: 'Refused', reason: 'Other', message: cause.message, cause });
 });

@@ -52,18 +52,18 @@ function canonical(value: JsonValue): JsonValue {
 }
 
 const GOLDENS = [
-	'c2893ede0adb0bd76e359ce4d6b953f8560ffb7ab71b7baeac847f897cef3570',
-	'8b15575125ecae0b21dbc113f9d1b96448831c87e0eeed11b3c671c65813b74a',
-	'01ee9403ce062e6d23d23346d9c93c1137a04b0552200fdeb3f476a9ee0f1a24',
-	'3b3915ee0447c2c8fb0ae09c8f7df0eea8ca57c9bc5e830ffaa2ddeab1f38319',
-	'ae216a2dd5c95c8a610a2f67eb20a87363169f3d1bf9b3f877022dd1c3349893',
-	'b9265435188949b890bf488db3500ed7bf75b3fa2ce5ccef1c5f9e9d7e707ca7',
-	'd3036367430a66bc92a3baa960509aeb8a48aa3238ba09d613fbc152256fe702',
-	'40ad7db1cac62814d02983fc9674b45a2690788bd507c5936b9d6cd3bf4792a2',
-	'dba15d9699040a1b2d48d449e7cd100478147c631cff01951818282d2b1f2176',
-	'dc5e9da3c8e5005bd56dc87d7a8c2de1d0aced78a9f5d03f41496fe0043e37f1',
-	'36fc955d25c89f15ffc3c396f75c5db68d0028a15191766d1070d16c1b4b7902',
-	'e887d5fbb944e0775d812018b7ee57f5a10e4baa0b1ee7acf8153544e5f320cd'
+	'275f16280373ecd876b4d436ea796a8ddbed9317cbdb09a39fdeff5d0958aaf5',
+	'4a76726261bb14db3acbc467a06cc55bf5ce2e33226049f97b529b15977398a9',
+	'03844c0a9ebc174e59ff702b35b7e4928d622486b0db027bad3961fb0e83018f',
+	'9a7f8a16c298b487ed95d185950cd8f17b80b89477efa3025b7ab50a607a0428',
+	'eabf078a201f5eede2d18c6fc1af345ae282478bcaa26aefb66029855f4980a9',
+	'9e21d6183733f8d65076ee28c7dda12ad6d89d5a9a913efed1ac6e32b6a1fca7',
+	'df95429d95cfff2fcdccc60c63494fca402d22e7f9104a347ea3adfefad5aa90',
+	'3efbc4c58f1c50f6c0d49c2965a2b8da71cdcaefad67a43b6c5aff15105a276a',
+	'cbf3339e76475c0823cbb5f6d20f6a74ca8c6b25149b3a32493c291df48e7c3b',
+	'60abd4c90b74e5d824570929b387f700c2db6832faf1ce5d118621b75175d45d',
+	'e82888d5d4554f2d607ed80ebe104befd89eeab91b0559f42d361f9080bf2742',
+	'd2c8a484f419082b1c971be47f707e7255f1ee4eabe6b92c228014817b36cc6d'
 ];
 
 test('drag uses the reference harness coordinate errors for malformed start and end points', () => {
@@ -420,5 +420,52 @@ test('script operation decoders project canonical values and errors without a to
 		}
 	}
 	expect(scriptReads.find({ query: 'Save', scroll: undefined }).unwrap().scroll).toBe('Scroll');
-	expect(scriptActions.wait({ milliseconds: 0 }).unwrap().milliseconds).toBe(0);
+	expect(scriptActions.wait({ milliseconds: 0 }).unwrap().until).toEqual({ _tag: 'Time', milliseconds: 0 });
+});
+
+test('a wait step takes exactly one of text, gone or milliseconds', () => {
+	const plan = resolveToolPlan(normalizePolicy(base).unwrap());
+	function decoded(body: JsonRecord) {
+		const batch = step(plan, { action: 'wait', ...body });
+		if (batch._tag !== 'Act') {
+			throw new Error('Expected an act command');
+		}
+		const { command } = batch.steps[0];
+		return command._tag === 'ActWait' ? command.until : command._tag === 'InvalidArguments' && command.message;
+	}
+	expect(decoded({ text: 'Records Found' })).toEqual({ _tag: 'Shown', text: 'Records Found' });
+	expect(decoded({ gone: 'Loading' })).toEqual({ _tag: 'Gone', text: 'Loading' });
+	expect(decoded({ milliseconds: 2000 })).toEqual({ _tag: 'Time', milliseconds: 2000 });
+	expect(decoded({ text: 'a'.repeat(200) })).toEqual({ _tag: 'Shown', text: 'a'.repeat(200) });
+	const oneOf = 'wait takes exactly one of text, gone or milliseconds.';
+	const mixed: readonly JsonRecord[] = [{}, { text: 'a', gone: 'b' }, { text: 'a', milliseconds: 1 }];
+	for (const body of mixed) {
+		expect(decoded(body)).toBe(oneOf);
+	}
+	for (const key of ['text', 'gone']) {
+		for (const value of ['', '   ', 'a'.repeat(201), 7, null]) {
+			expect(decoded({ [key]: value })).toBe(`${key} must contain 1 to 200 non-whitespace characters.`);
+		}
+	}
+	for (const milliseconds of [-1, 10_001]) {
+		expect(decoded({ milliseconds })).toBe('milliseconds must be between 0 and 10000.');
+	}
+	const steps = plan.tools.find((tool) => tool.name === act)?.parameters.properties.steps;
+	expect(steps).toMatchObject({
+		items: {
+			properties: {
+				text: {
+					type: 'string',
+					minLength: 1,
+					maxLength: 200,
+					description: 'wait (if loading): rendered text shows (≤10 s)'
+				},
+				gone: { type: 'string', maxLength: 200, description: 'wait (if loading): rendered text gone (≤10 s)' },
+				milliseconds: {
+					type: 'number',
+					description: 'wait: 0–10000 ms; only to pace polling'
+				}
+			}
+		}
+	});
 });

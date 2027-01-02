@@ -5,7 +5,7 @@ headless shell; `-- --driver cdp` runs the same gate over direct CDP (default: `
 select another installed executable. The gate does not download a browser.
 Leave loopback ports 4311 and 4312 free before starting.
 
-The gate checks the ordered plan: 45 Main, 1 Builder, 17 App Native and 3 Pure
+The gate checks the ordered plan: 45 Main, 1 Builder, 25 App Native and 3 Pure
 outcomes. It replays all calls, including setup and verification evidence, and
 checks actual command completion and counter progression. It writes
 `tmp/p2-conformance-results.json` (`tmp/p3-conformance-cdp.json` for `cdp`) and exits nonzero on failure. The reference

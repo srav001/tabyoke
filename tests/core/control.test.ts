@@ -47,7 +47,8 @@ import {
 	CleanupFailedError,
 	NONE_CLEANUP,
 	extractCleanupFailure,
-	stoppedError
+	stoppedError,
+	driverFailure
 } from '../../src/core/errors.ts';
 import type { BrowserText } from '../../src/core/format.ts';
 import { createPageController, createRouteMemory } from '../../src/core/page.ts';
@@ -1195,7 +1196,11 @@ async function pageViewSession(
 	};
 }
 
-function hungTravel(stopped: string[], entered: () => void = () => {}): DocumentDriver['prepareMutation'] {
+function hungTravel(
+	stopped: string[],
+	entered: () => void = () => {},
+	failure: DriverError = pageChangedError()
+): DocumentDriver['prepareMutation'] {
 	return async function prepare<R extends PhysicalRequest>(
 		target: WriteTarget,
 		request: R
@@ -1209,7 +1214,7 @@ function hungTravel(stopped: string[], entered: () => void = () => {}): Document
 					permit.signal.addEventListener('abort', () => resolve(), { once: true })
 				);
 				stopped.push(request._tag === 'Travel' ? request.intent._tag : request._tag);
-				return Result.err(uncertain(pageChangedError()));
+				return Result.err(uncertain(failure));
 			}
 		});
 	};
@@ -1236,14 +1241,15 @@ test('a Page view Design reload stops its load at 60 seconds with the Design tex
 });
 
 test.each([
-	{ operation: 'visit', stops: 'Address' },
-	{ operation: 'reload', stops: 'Reload' },
-	{ operation: 'view', stops: 'Address' }
+	{ operation: 'visit', stops: 'Address', failure: pageChangedError() },
+	{ operation: 'reload', stops: 'Reload', failure: pageChangedError() },
+	{ operation: 'view', stops: 'Address', failure: pageChangedError() },
+	{ operation: 'visit', stops: 'Address', failure: driverFailure(new Error('Inspected target navigated or closed')) }
 ] as const)(
-	'a cancelled Page view $operation stops its load and reports the cancel',
-	async function ({ operation, stops }) {
+	'a cancelled Page view $operation stops its load and reports the cancel over $failure._tag',
+	async function ({ operation, stops, failure }) {
 		const stopped: string[] = [];
-		const { session, app, close } = await pageViewSession(hungTravel(stopped));
+		const { session, app, close } = await pageViewSession(hungTravel(stopped, undefined, failure));
 		app.refreshFloor = operation === 'visit' ? 1 : 2;
 		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
 		const caller = new AbortController();
@@ -3076,6 +3082,31 @@ test('view routes a current document and loads a stale one', async function () {
 		{ _tag: 'Reload' },
 		{ _tag: 'Design', path: explicit, load: 'Fresh' }
 	]);
+	await h.session.close();
+});
+
+test('a view whose text scroll meets a replaced document still opens', async function () {
+	const evaluated: string[] = [];
+	async function evaluate(_document: unknown, op: string) {
+		evaluated.push(op);
+		return op === 'scrollToText'
+			? Result.err(driverFailure(new Error('Inspected target navigated or closed')))
+			: Result.ok(false);
+	}
+	const h = sessionFixture({
+		commands: { perform: unexpected },
+		page: {
+			async navigate() {
+				return Result.ok({ movement: 'moved' as const, document: h.readTarget().document });
+			},
+			// SAFETY: A view evaluates only the text scroll and the password probe, answered here.
+			evaluate: evaluate as PageController['evaluate']
+		}
+	});
+	expect(await h.session.host.view({ ...VIEW_INPUT, scrollTo: { _tag: 'Text', text: 'Total' } })).toMatchObject({
+		value: { _tag: 'Opened', signIn: false }
+	});
+	expect(evaluated).toEqual(['scrollToText', 'passwordVisible']);
 	await h.session.close();
 });
 

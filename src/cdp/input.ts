@@ -5,8 +5,8 @@ import { Result } from 'better-result';
 import { createCleanupStack } from '../core/cleanup.ts';
 import type { CleanupStack } from '../core/cleanup.ts';
 import type { PreparedFormField } from '../core/commands.ts';
-import type { CursorPacing, ViewPolicy } from '../core/config.ts';
-import { OPTION_ENABLE_TIMEOUT_MS, READ_GATE_ABORT_WAIT_MS } from '../core/constants.ts';
+import type { AgentOverlayPolicy, CursorPacing, ViewPolicy } from '../core/config.ts';
+import { GLIDE_GRACE_MS, OPTION_ENABLE_TIMEOUT_MS, READ_GATE_ABORT_WAIT_MS } from '../core/constants.ts';
 import type { ViewerPersonInput } from '../core/control.ts';
 import {
 	decodeFileVerdict,
@@ -15,13 +15,15 @@ import {
 	io,
 	notApplied,
 	prepared,
-	uncertain
+	uncertain,
+	UNSUPPORTED
 } from '../core/driver-support.ts';
 import type {
 	AuthorizedUploadFiles,
 	BoundElement,
 	CursorEvent,
 	DispatchPermit,
+	DocumentDriver,
 	DriverChooser,
 	DriverFieldIdentity,
 	PhysicalWriteFailure,
@@ -32,9 +34,11 @@ import type {
 	PreparedWrite,
 	WriteGate,
 	UploadTransport,
-	WriteTarget
+	WriteTarget,
+	Feature
 } from '../core/driver.ts';
 import type {
+	AbortedError,
 	CleanupFailedError,
 	CleanupStepFailure,
 	PageChangedError,
@@ -48,14 +52,16 @@ import {
 	attachmentOf,
 	cleanupOf,
 	extractCleanupFailure,
+	isDocumentReplaced,
 	mergeCleanupErrors,
 	pageChangedError,
 	refusedError
 } from '../core/errors.ts';
 import type { JsonRecord, JsonValue } from '../core/format.ts';
-import { isRecord, isString, presence } from '../core/guards.ts';
+import { isFiniteNumber, isRecord, isString, presence } from '../core/guards.ts';
 import type { CheckedClickRequest, DirectPointerAction } from '../core/page.ts';
 import { reportPrivateOperationFailure } from '../core/privacy.ts';
+import type { AgentOverlayRequest } from '../core/renderer-input.ts';
 import type { DocumentId, ViewportSize } from '../core/session-machine.ts';
 import { asSignal, awaitBounded, checkCancel } from '../core/signal.ts';
 import type { WaitCancel } from '../core/signal.ts';
@@ -72,7 +78,8 @@ import {
 	decodeDescribedNode,
 	decodeEvaluation,
 	decodeFileChooser,
-	decodeResolvedNode
+	decodeResolvedNode,
+	decodeValue
 } from './protocol.ts';
 import type { OpenedChooser } from './protocol.ts';
 import type { DocumentRead } from './reads.ts';
@@ -193,11 +200,24 @@ type HoldEvent =
 
 export type CursorStep = Pick<CursorEvent, 'point' | 'click' | 'glideMs'>;
 
-export function inputOwner(input: InputPage, pacing: CursorPacing, cursor: (step: CursorStep) => void) {
+type Cover =
+	| { readonly _tag: 'Visible' }
+	| { readonly _tag: 'Concealed'; readonly count: number; readonly painted: Promise<unknown> };
+
+export function inputOwner(
+	input: InputPage,
+	pacing: CursorPacing,
+	{ pointer, edge }: AgentOverlayPolicy,
+	cursor: (step: CursorStep) => void
+) {
+	const drawing = pointer === 'Animated' ? 'Pointer' : edge === 'Off' ? 'Off' : 'Edge';
+	let cover: Cover = { _tag: 'Visible' };
 	const { platform, send } = input;
 	const held = new Map<string, Hold>();
 	const initial = input.viewport();
 	let point: Point = { x: initial.width / 2, y: initial.height / 2 };
+	// EDGE_CASE: A fill moves only the drawn pointer; a wheel still goes where the physical one is.
+	let drawn = point;
 	const drag: DragDevice =
 		input.drag._tag === 'Device' ? input.drag.device : { down: dragDown, move: dragMove, up: dragUp };
 
@@ -269,16 +289,116 @@ export function inputOwner(input: InputPage, pacing: CursorPacing, cursor: (step
 		return cleanup._tag === 'Failed' ? Result.err(cleanup.error) : Result.ok();
 	}
 
-	function present(to: Point, action: 'Click' | 'Move', signal: AbortSignal) {
-		const distance = Math.hypot(point.x - to.x, point.y - to.y);
+	async function paint(request: AgentOverlayRequest): Promise<Result<void, DriverError>> {
+		const reply = await send('Runtime.evaluate', {
+			expression: `(${RENDERER_HELPERS_SOURCE.agentOverlay})(${JSON.stringify(request)})`,
+			awaitPromise: true,
+			returnByValue: true
+		});
+		return reply
+			.andThen(decodeValue)
+			.andThen((painted) =>
+				painted === true ? Result.ok() : Result.err(refusedError('The page did not draw the agent overlay.'))
+			);
+	}
+
+	function draw(to: Point, click: 'Click' | 'Move', glideMs: number) {
+		const from = drawn;
+		drawn = to;
+		return paint({ _tag: 'Show', pointer, edge, cover: cover._tag, from, to, click, glideMs });
+	}
+
+	async function present(to: Point, action: 'Click' | 'Move', signal: AbortSignal): Promise<void> {
+		if (signal.aborted) {
+			return;
+		}
+		const from = drawing === 'Pointer' ? drawn : point;
+		const distance = Math.hypot(from.x - to.x, from.y - to.y);
 		const glide =
-			pacing === 'Demo' && distance > 0
+			(drawing === 'Pointer' || pacing === 'Demo') && distance > 0
 				? Math.round(Math.min(220, Math.max(120, 120 + 20 * Math.log2(distance / 24 + 1))))
 				: 0;
-		const delay = glide > 0 ? glide : action === 'Click' && pacing !== 'None' ? 50 : 0;
+		const fallback = pacing === 'Demo' && glide > 0 ? glide : action === 'Click' && pacing !== 'None' ? 50 : 0;
 		cursor({ point: to, click: action, glideMs: glide });
-		return delay > 0 ? sleep(delay, undefined, { signal }) : Promise.resolve();
+		if (drawing === 'Pointer') {
+			const arrived = draw(to, action, glide);
+			if (glide > 0) {
+				// EDGE_CASE: A hidden tab's animations do not advance, so the wait for the arrival is bounded.
+				const settled = new AbortController();
+				const stop = { signal: AbortSignal.any([signal, settled.signal]) };
+				try {
+					await Promise.race([
+						arrived.then((reply) =>
+							reply.isErr() && fallback > 0 ? sleep(fallback, undefined, stop) : undefined
+						),
+						sleep(glide + GLIDE_GRACE_MS, undefined, stop)
+					]);
+				} finally {
+					settled.abort();
+				}
+				return;
+			}
+		}
+		if (fallback > 0) {
+			await sleep(fallback, undefined, { signal });
+		}
 	}
+
+	// EDGE_CASE: A fill or an upload has no mouse event of its own, so the pointer is drawn there first.
+	async function reachElement(object: HeldObject, signal: AbortSignal): Promise<Result<void, AbortedError>> {
+		if (drawing === 'Pointer' && !signal.aborted) {
+			const reply = await object.call(RENDERER_HELPERS_SOURCE.formPosition);
+			if (
+				reply.isOk() &&
+				isRecord(reply.value) &&
+				isFiniteNumber(reply.value.x) &&
+				isFiniteNumber(reply.value.y)
+			) {
+				const { width, height } = input.viewport();
+				const at = {
+					x: Math.min(width, Math.max(0, reply.value.x)),
+					y: Math.min(height, Math.max(0, reply.value.y))
+				};
+				await io(() => present(at, 'Move', signal));
+			}
+		}
+		return checkCancel(asSignal(signal), 'Write');
+	}
+
+	const agentOverlay: DocumentDriver['agentOverlay'] =
+		drawing === 'Off'
+			? UNSUPPORTED
+			: {
+					_tag: 'Available',
+					operations: {
+						show: (visibility) =>
+							visibility === 'Shown' ? draw(drawn, 'Move', 0) : paint({ _tag: 'Remove' })
+					}
+				};
+
+	function reveal(): void {
+		if (cover._tag === 'Visible') {
+			return;
+		}
+		if (cover.count > 1) {
+			cover = { ...cover, count: cover.count - 1 };
+			return;
+		}
+		cover = { _tag: 'Visible' };
+		void paint({ _tag: 'Reveal' });
+	}
+
+	function conceal() {
+		const concealed: Cover =
+			cover._tag === 'Concealed'
+				? { ...cover, count: cover.count + 1 }
+				: { _tag: 'Concealed', count: 1, painted: paint({ _tag: 'Conceal' }) };
+		cover = concealed;
+		return { painted: concealed.painted, reveal };
+	}
+
+	const concealment: Feature<{ conceal: typeof conceal }> =
+		drawing === 'Off' ? UNSUPPORTED : { _tag: 'Available', operations: { conceal } };
 
 	function viewportPoint(x: number, y: number): Point {
 		const viewport = input.viewport();
@@ -583,6 +703,9 @@ export function inputOwner(input: InputPage, pacing: CursorPacing, cursor: (step
 							yield* admission(permit);
 							yield* Result.await(move(at));
 							cursor({ point: at, click: 'Move', glideMs: 0 });
+							if (drawing === 'Pointer' && !permit.signal.aborted) {
+								void draw(at, 'Move', 0);
+							}
 							permit.confirmProgress(++applied);
 						}
 						return Result.ok();
@@ -693,7 +816,16 @@ export function inputOwner(input: InputPage, pacing: CursorPacing, cursor: (step
 		return prepareKeys(action, text, platform);
 	}
 
-	return { release, operation, present, viewportPoint, keys };
+	return {
+		release,
+		operation,
+		present,
+		reachElement,
+		concealment,
+		agentOverlay,
+		viewportPoint,
+		keys
+	};
 }
 
 export type InputOwner = ReturnType<typeof inputOwner>;
@@ -1188,17 +1320,6 @@ const STALE_ARM: Armed = { position: STALE, check: UNCHECKED };
 const ACTIVATION_PRIOR = { Arming: 'Prepared', Dispatching: 'Arming', Dispatched: 'Dispatching' } as const;
 const HIT = "Object.getOwnPropertyDescriptor(window, Symbol.for('tabyoke.dom-walk')).value.piercePoint";
 
-// EDGE_CASE: A navigation destroys the realm holding the activation state, leaving nothing to release.
-const CONTEXT_GONE = /Cannot find context with specified id|Execution context was destroyed|Cannot find object with id/;
-
-function contextGone(error: DriverError) {
-	return (
-		error._tag === 'PageChanged' ||
-		error._tag === 'Stopped' ||
-		(error._tag === 'Refused' && CONTEXT_GONE.test(error.message))
-	);
-}
-
 // EDGE_CASE: A navigation can reject a ref evaluation before the driver observes it.
 function orStale<A>(reply: Result<A, DriverError>, stale: A): Result<A, DriverError> {
 	return reply.isErr() && (reply.error._tag === 'Refused' || reply.error._tag === 'PageChanged')
@@ -1283,7 +1404,11 @@ export async function checkedClickRef(
 			if (Object.getOwnPropertyDescriptor(window, pending)?.value === ${token}) delete window[pending];
 			return ${ACTIVATION}?.finish(${token}, ${JSON.stringify(kind)});
 		})()`);
-		return result.isErr() && (frame.detached() || contextGone(result.error)) ? Result.ok(null) : result;
+		// EDGE_CASE: A navigation destroys the realm holding the activation state, leaving nothing to release.
+		return result.isErr() &&
+			(frame.detached() || result.error._tag === 'Stopped' || isDocumentReplaced(result.error))
+			? Result.ok(null)
+			: result;
 	}
 
 	async function arm(signal: AbortSignal): Promise<Result<Armed, DriverError>> {

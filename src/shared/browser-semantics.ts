@@ -19,6 +19,7 @@ import {
 	cleanupOf,
 	errorMessage,
 	extractCleanupFailure,
+	isDocumentReplaced,
 	refusedError,
 	stoppedFrom,
 	abortedFrom
@@ -286,7 +287,10 @@ export function createReadGate(params: {
 				if (cleanup._tag === 'Failed') {
 					failures.push(...cleanup.error.failures);
 				}
-				if (cleanup._tag === 'Failed' || result.error._tag !== 'Aborted') {
+				if (
+					cleanup._tag === 'Failed' ||
+					(result.error._tag !== 'Aborted' && !isDocumentReplaced(result.error))
+				) {
 					report('read-late-work', result.error);
 				}
 			} else if (releaseLate._tag === 'Release') {

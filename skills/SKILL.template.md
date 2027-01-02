@@ -70,6 +70,8 @@ Top-level keys (any other key is refused):
 - `version`: `1` (required).
 - `connection`: the browser connection (Launch, Attach, or ConsentAttach; required).
 - `defaultScreenshot`: `"None"` (default) or `"Auto"`.
+- `pointer`: opt-in `"Animated"` draws an agent pointer in the page (default `"Off"`).
+- `edge`: opt-in `"Thin"` or `"Bold"` glows on the page edges while the agent drives (default `"Off"`).
 - `maxSteps`: browser steps one session may take before it refuses more (default `320`). A long-lived MCP server
   shares one budget across every conversation it serves, so raise it for long sessions.
 - `allowedUploadDirs`: opt-in list of folders uploads may read from. Empty means uploads are denied.

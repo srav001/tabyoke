@@ -98,3 +98,12 @@ export type ResolveRefResult =
 
 export type ScrollTargetResult = { readonly _tag: 'Scrolled' } | { readonly _tag: 'Unavailable' };
 export type RevealRefResult = { readonly _tag: 'Revealed' } | { readonly _tag: 'InPlace' };
+
+export type PointerStyle = 'Off' | 'Animated';
+
+export type EdgeStyle = 'Off' | 'Thin' | 'Bold';
+
+export interface AgentOverlayPolicy {
+	readonly pointer: PointerStyle;
+	readonly edge: EdgeStyle;
+}

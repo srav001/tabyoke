@@ -307,7 +307,10 @@ describe('direct CDP driver reads', () => {
 		console.log(`accessibility: ${names(child).length} child items in ${elapsed.toFixed(0)} ms (both captures)`);
 	});
 
-	function quietReads(quietRealm: Parameters<typeof documentReads>[0]['quietRealm']) {
+	function quietReads(
+		quietRealm: Parameters<typeof documentReads>[0]['quietRealm'],
+		port: Partial<Parameters<typeof documentReads>[0]> = {}
+	) {
 		const scope = createCleanupStack({ _tag: 'StderrOnly' });
 		const tabState = createTabState({
 			viewport: { width: 800, height: 600 },
@@ -328,7 +331,9 @@ describe('direct CDP driver reads', () => {
 				axTree: async () => Result.ok([]),
 				cookies: async () => Result.ok([]),
 				hover: async () => Result.ok('default'),
-				capture: async () => Result.ok(new Uint8Array())
+				concealment: { _tag: 'Unsupported' },
+				capture: async () => Result.ok(new Uint8Array()),
+				...port
 			},
 			scope,
 			{
@@ -341,6 +346,35 @@ describe('direct CDP driver reads', () => {
 		);
 		return { members, scope };
 	}
+	test('captures after a short wait while the page holds the overlay Conceal, and not once cancelled', async () => {
+		const events: string[] = [];
+		const held = new Promise<never>(() => {});
+		const reveal = () => {
+			events.push('Reveal');
+		};
+		const { members, scope } = quietReads(async () => unexpected(), {
+			concealment: { _tag: 'Available', operations: { conceal: () => ({ painted: held, reveal }) } },
+			capture: async () => {
+				events.push('capture');
+				return Result.ok(new Uint8Array([1]));
+			}
+		});
+		const started = performance.now();
+		expect((await members.image({ _tag: 'None' }, NONE)).unwrap()).toEqual(new Uint8Array([1]));
+		const waited = performance.now() - started;
+		expect(events).toEqual(['capture', 'Reveal']);
+		expect(waited).toBeGreaterThanOrEqual(140);
+		expect(waited).toBeLessThan(600);
+		events.length = 0;
+		const stop = new AbortController();
+		const pending = members.image({ _tag: 'None' }, asSignal(stop.signal));
+		stop.abort('stopped');
+		expect((await pending).isErr()).toBe(true);
+		await vi.waitFor(() => expect(events).toEqual(['Reveal']));
+		await scope.close();
+		console.log(`held Conceal: captured after ${waited.toFixed(0)} ms; a cancelled capture took no shot`);
+	});
+
 	const quietWait = {
 		_tag: 'Wait',
 		after: { _tag: 'Immediate' },

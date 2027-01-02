@@ -2,7 +2,7 @@ import { Result } from 'better-result';
 import { afterEach, beforeEach, expect, test, vi } from 'vite-plus/test';
 
 import type { DriverError } from '../../src/core/errors.ts';
-import { abortedError, CleanupFailedError, stoppedError } from '../../src/core/errors.ts';
+import { abortedError, CleanupFailedError, stoppedError, driverFailure } from '../../src/core/errors.ts';
 import { createPrivacyVault } from '../../src/core/privacy.ts';
 import type {
 	AxFrameResult,
@@ -656,6 +656,15 @@ test('read gate logs a late failure label without printing registered private te
 	}
 	expect(log).toContain('read-late-work');
 	expect(log).not.toContain(marker);
+});
+
+test('read gate reports nothing when an abandoned read ends with its replaced document', async () => {
+	const { gate, report } = reportedGate(async () => Result.ok());
+	const { caller, controller, pending } = pendingRead<string>(gate);
+	controller.abort();
+	pending.resolve(Result.err(driverFailure(new Error('Execution context was destroyed'))));
+	expect(await caller).toMatchObject({ error: { _tag: 'Aborted', cleanup: { _tag: 'None' } } });
+	expect(report).not.toHaveBeenCalled();
 });
 
 test.each([1999, 2001])('read gate attaches only nested cleanup observed by delivery (%d ms)', async (at) => {

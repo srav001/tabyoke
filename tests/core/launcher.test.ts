@@ -421,7 +421,7 @@ describe('profile lock', () => {
 		const next = await expectOk(params(connection, log));
 		expect((await next.close()).isOk()).toBe(true);
 		console.log('lock: 1/5 concurrent launches won, other-process competitor refused, profile kept');
-	});
+	}, 30_000);
 
 	test('reclaims only a record whose holder and browser are proven gone', async () => {
 		const dead = spawn('true');
@@ -483,7 +483,7 @@ describe('profile lock', () => {
 		]);
 		expect(existsSync(lockPath('retained'))).toBe(true);
 		expect(existsSync(root)).toBe(true);
-		expect(elapsed).toBeLessThan(6_750);
+		expect(elapsed).toBeLessThan(computeBrowserTeardownBoundMs() + 100);
 		console.log(`unconfirmed exit: retained lock + session dir, close ${elapsed.toFixed(0)} ms`);
 		await rm(root, { recursive: true, force: true });
 	}, 30_000);
@@ -555,6 +555,66 @@ describe('replacement', () => {
 		60_000
 	);
 
+	test.each(['close', 'relaunch'] as const)(
+		'a browser that misses its graceful exit is killed and %s succeeds',
+		async (action) => {
+			const name = `stalled-${action}`;
+			const log = driverLog();
+			const input = params(persistent(name), log);
+			const browser = await expectOk(input);
+			const group = browserGroup(profileDir(name));
+			process.kill(-group, 'SIGSTOP');
+			const done =
+				action === 'close' ? await browser.close() : await replacer(browser).replaceChild(request()).settled;
+			expect(done.isErr() ? done.error.message : 'Ok').toBe('Ok');
+			expect(groupMembers(group)).toBe(0);
+			expect(input.journal.recent().map(({ type, details }) => [type, details.reply])).toEqual([
+				['browser_graceful_exit_missed', 'TimedOut']
+			]);
+			expect((await browser.close()).isOk()).toBe(true);
+			expect(existsSync(lockPath(name))).toBe(false);
+			expect(existsSync(profileDirOf(log.options[0]))).toBe(false);
+		},
+		30_000
+	);
+
+	test.each([
+		{
+			reply: 'closes its pipe',
+			onClose: 'readSync(3, chunk); closeSync(3); closeSync(4);',
+			failures: 0,
+			events: [['browser_graceful_exit_missed', 'Closed']]
+		},
+		{ reply: 'refuses to close', onClose: 'answer({ error: { code: -32000 } });', failures: 1, events: [] }
+	])(
+		'a browser that $reply and exits slowly is killed, with $failures close failures',
+		async ({ onClose, failures, events }) => {
+			const name = `slow-exit-${failures}`;
+			const browserSource = [
+				'const { closeSync, readSync, writeSync } = require("node:fs");',
+				'const chunk = Buffer.alloc(4096);',
+				'const request = () => JSON.parse(chunk.toString("utf8", 0, readSync(3, chunk) - 1));',
+				'const answer = (reply) => writeSync(4, JSON.stringify({ id: request().id, ...reply }) + "\\0");',
+				'answer({ result: {} });',
+				onClose,
+				'setTimeout(() => {}, 30_000);'
+			].join(' ');
+			const executablePath = await script(name, `exec '${process.execPath}' -e '${browserSource}' -- "$@"`);
+			const connection = launchConfig({ executablePath, profile: { _tag: 'Persistent', name } });
+			const input = params(connection, driverLog(), {
+				createDriver: () => Promise.resolve(Result.ok(STUB_DRIVER))
+			});
+			const browser = await expectOk(input);
+			const group = browserGroup(profileDir(name));
+			const closed = await browser.close();
+			expect(closed.isErr() ? closed.error.failures : []).toHaveLength(failures);
+			expect(groupMembers(group)).toBe(0);
+			expect(input.journal.recent().map(({ type, details }) => [type, details.reply])).toEqual(events);
+			expect(existsSync(lockPath(name))).toBe(false);
+		},
+		30_000
+	);
+
 	test('an old-child cleanup failure fails the relaunch without starting a new browser', async () => {
 		const log = driverLog();
 		const browser = await expectOk(
@@ -568,7 +628,7 @@ describe('replacement', () => {
 		const closed = await browser.close();
 		expect(closed.isErr() && closed.error.failures).toHaveLength(1);
 		expect(existsSync(lockPath('dirty'))).toBe(false);
-	});
+	}, 30_000);
 });
 
 describe('attach', () => {
@@ -764,26 +824,30 @@ describe('cancellation and failure paths', () => {
 		};
 	}
 
-	test.each(['abort', 'close'] as const)('%s during old-child retirement spawns 0 new browsers', async (stop) => {
-		const shell = await countingShell(`retire-${stop}`);
-		const profile = { _tag: 'Persistent', name: `retiring-${stop}` } as const;
-		const browser = await expectOk(params(launchConfig({ executablePath: shell.path, profile }), driverLog()));
-		const abort = new AbortController();
-		const pending = replacer(browser).replaceChild({
-			targetMode: 'Headless',
-			targetUrl: 'about:blank',
-			signal: abort.signal
-		});
-		if (stop === 'abort') {
-			abort.abort('stop');
-		} else {
+	test.each(['abort', 'close'] as const)(
+		'%s during old-child retirement spawns 0 new browsers',
+		async (stop) => {
+			const shell = await countingShell(`retire-${stop}`);
+			const profile = { _tag: 'Persistent', name: `retiring-${stop}` } as const;
+			const browser = await expectOk(params(launchConfig({ executablePath: shell.path, profile }), driverLog()));
+			const abort = new AbortController();
+			const pending = replacer(browser).replaceChild({
+				targetMode: 'Headless',
+				targetUrl: 'about:blank',
+				signal: abort.signal
+			});
+			if (stop === 'abort') {
+				abort.abort('stop');
+			} else {
+				expect((await browser.close()).isOk()).toBe(true);
+			}
+			await pending.settled;
 			expect((await browser.close()).isOk()).toBe(true);
-		}
-		await pending.settled;
-		expect((await browser.close()).isOk()).toBe(true);
-		console.log(`${stop} during retirement: ${shell.spawns() - 1} extra spawns`);
-		expect(shell.spawns()).toBe(1);
-	});
+			console.log(`${stop} during retirement: ${shell.spawns() - 1} extra spawns`);
+			expect(shell.spawns()).toBe(1);
+		},
+		30_000
+	);
 
 	test('abort during the profile lock wait returns Aborted at once with 0 spawns', async () => {
 		const shell = await countingShell('locked');
@@ -883,31 +947,70 @@ describe('cancellation and failure paths', () => {
 		expect(reasons[0]).not.toBe('Browser session closed.');
 	});
 
-	async function closeFrozen(extra: (log: DriverLog) => Partial<AcquireBrowserParams>) {
-		const stubborn: ProcessKillOps = { ...defaultProcessKillOps(), signalPosixGroup: () => ({ _tag: 'Alive' }) };
+	test('a temporary profile close kills its browser without waiting for a graceful exit', async () => {
+		const ops = defaultProcessKillOps();
+		const steps: (string | number)[] = [];
+		const recording: ProcessKillOps = {
+			...ops,
+			signalPosixGroup(pgid, signal) {
+				if (signal !== 0) {
+					steps.push(signal);
+				} else if (steps.at(-1) === 'SIGKILL') {
+					return { _tag: 'Alive' };
+				}
+				return ops.signalPosixGroup(pgid, signal);
+			},
+			sleep(ms) {
+				steps.push(ms);
+				return ops.sleep(ms);
+			}
+		};
 		const log = driverLog();
-		const browser = await expectOk(params(launchConfig(), log, { killOps: stubborn, ...extra(log) }));
+		const browser = await expectOk(params(launchConfig(), log, { killOps: recording }));
 		const root = profileDirOf(log.options[0]);
 		const pgid = browserGroup(root);
+		process.kill(-pgid, 'SIGSTOP');
+		const closed = await browser.close();
+		expect(closed.isErr() ? closed.error.failures.map((failure) => failure.error.message) : []).toEqual([]);
+		expect(steps.slice(0, 2)).toEqual(['SIGTERM', 'SIGKILL']);
+		const polls = steps.slice(2);
+		expect(polls.length).toBeGreaterThan(0);
+		expect(polls.filter((poll) => !(Number(poll) <= 5))).toEqual([]);
+		expect(groupMembers(pgid)).toBe(0);
+		expect(existsSync(root)).toBe(false);
+	}, 30_000);
+
+	async function closeFrozen(name: string, extra: (log: DriverLog) => Partial<AcquireBrowserParams> = () => ({})) {
+		const stubborn: ProcessKillOps = { ...defaultProcessKillOps(), signalPosixGroup: () => ({ _tag: 'Alive' }) };
+		const log = driverLog();
+		const input = params(launchConfig({ profile: { _tag: 'Persistent', name } }), log, {
+			killOps: stubborn,
+			...extra(log)
+		});
+		const browser = await expectOk(input);
+		const root = profileDirOf(log.options[0]);
+		const pgid = browserGroup(profileDir(name));
 		process.kill(-pgid, 'SIGSTOP');
 		const started = performance.now();
 		const closed = await browser.close();
 		const elapsed = performance.now() - started;
 		process.kill(-pgid, 'SIGKILL');
 		await rm(root, { recursive: true, force: true, maxRetries: 5 });
-		return { elapsed, failures: closed.isErr() ? closed.error.failures : [] };
+		const missed = input.journal.recent().filter(({ type }) => type === 'browser_graceful_exit_missed');
+		return { elapsed, failures: closed.isErr() ? closed.error.failures : [], missed };
 	}
 
 	test('a hung Browser.close with an unconfirmed exit stays within the teardown bound', async () => {
-		const { elapsed, failures } = await closeFrozen(() => ({}));
+		const { elapsed, failures, missed } = await closeFrozen('frozen');
 		const bound = computeBrowserTeardownBoundMs();
 		console.log(`hung close: ${elapsed.toFixed(0)} ms (bound ${bound} ms), ${failures.length} failures`);
 		expect(elapsed).toBeLessThan(bound + 100);
-		const messages: string[] = [];
-		for (const failure of failures) {
-			messages.push(failure.error.message);
-		}
-		expect(messages.join(' ')).toContain('did not exit within');
+		expect(missed.map(({ details }) => details.reply)).toEqual(['TimedOut']);
+		expect(failures.map((failure) => failure.kind)).toEqual([
+			'ProcessTerminationUnconfirmed',
+			'ProcessTerminationUnconfirmed'
+		]);
+		expect(existsSync(lockPath('frozen'))).toBe(true);
 	}, 30_000);
 
 	test('a frozen browser whose driver close also hangs stays within one graceful budget', async () => {
@@ -915,14 +1018,16 @@ describe('cancellation and failure paths', () => {
 			await sleep(LEASE_RETIRE_TIMEOUT_MS);
 			return Result.err(refusedError('driver did not answer'));
 		}
-		const { elapsed, failures } = await closeFrozen((log) => ({ createDriver: fakeDriver(log, hungDriverClose) }));
+		const { elapsed, missed } = await closeFrozen('frozen-driver', (log) => ({
+			createDriver: fakeDriver(log, hungDriverClose)
+		}));
 		const bound = computeBrowserTeardownBoundMs();
-		const messages = failures.map((failure) => failure.error.message);
 		console.log(`frozen driver close + frozen browser: ${elapsed.toFixed(0)} ms (bound ${bound} ms)`);
 		expect(elapsed).toBeLessThan(bound + 100);
-		const remaining = /did not exit within (\d+) ms of Browser\.close/.exec(messages.join(' '))?.[1];
-		console.log(`Browser.close budget left after the hung driver close: ${remaining} ms`);
-		expect(Number(remaining)).toBeLessThanOrEqual(1_000);
+		const remaining = missed[0]?.details.budgetMs;
+		console.log('Browser.close budget left after the hung driver close, ms:', remaining);
+		expect(remaining).toBeLessThanOrEqual(1_000);
+		expect(missed[0]?.details.reply).toBe('TimedOut');
 	}, 30_000);
 
 	test('a failed relaunch reports the cleanup failure through settled and retire', async () => {
@@ -961,7 +1066,7 @@ describe('cancellation and failure paths', () => {
 		expect(retired.isErr() && retired.error.failures).toHaveLength(1);
 		expect((await browser.close()).isErr()).toBe(true);
 		expect(existsSync(lockPath('relaunch-cleanup'))).toBe(false);
-	});
+	}, 30_000);
 
 	test('a non-200 discovery response fails without reading its body', async () => {
 		const server = await serve((_, response) => {

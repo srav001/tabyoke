@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { Result } from 'better-result';
 
 import type { NameQuery, RefQuery } from './browser-wire.ts';
-import { killProcessGroup } from './cleanup.ts';
+import { killProcessGroup, signalProcess } from './cleanup.ts';
 import type { ProcessGroupTarget } from './cleanup.ts';
 import { canCapture, hasNoPhysicalEffects, isSettledBeforeUnload, REF_MESSAGES } from './commands.ts';
 import type { PresentedCommandReply, ScriptCommandRunner, StepOutcome } from './commands.ts';
@@ -28,6 +28,7 @@ import {
 	SCRIPT_RSS_LIMIT_BYTES,
 	SCRIPT_RSS_POLL_LINUX_MS,
 	SCRIPT_RSS_POLL_OTHER_MS,
+	SCRIPT_SLICE_WALL_MS,
 	SCRIPT_WALL_MS,
 	SCRIPT_MAX_LOG_BYTES,
 	SCRIPT_MAX_OUTPUT_BYTES,
@@ -40,15 +41,17 @@ import {
 	extractCleanupFailure,
 	formatUnknownError,
 	hostDefect,
+	isDocumentReplaced,
 	mergeCleanupErrors,
 	NONE_CLEANUP,
-	refusedError
+	refusedError,
+	STOPPED_LOAD_NOTICE
 } from './errors.ts';
 import type { AbortedError, BrowserError, CleanupAttachment, RefusedError } from './errors.ts';
 import { projectBrowserText } from './format.ts';
 import type { BrowserText, JsonRecord, JsonValue, TextProjector } from './format.ts';
 import { createByteFrameDecoder } from './frames.ts';
-import { errorCode, isBoolean, isFiniteNumber, isJsonArray, isList, isObject, isRecord, isString } from './guards.ts';
+import { isBoolean, isFiniteNumber, isJsonArray, isList, isObject, isRecord, isString } from './guards.ts';
 import type { AdaptiveObservation, PageController } from './page.ts';
 import type { JournalPublisher } from './privacy.ts';
 import { classifyRuntimeVersion, hostRuntimeEnv, selectRuntime } from './script-runtime.ts';
@@ -72,7 +75,8 @@ import {
 	scriptActions,
 	scriptReads,
 	SCROLL_ERROR,
-	SECRET_ERROR
+	SECRET_ERROR,
+	WAIT_FORM_ERROR
 } from './tool-schema.ts';
 import type { ActStep, FillField, ScriptActionByOp, SpatialTarget } from './tool-schema.ts';
 
@@ -548,14 +552,16 @@ async function probeProduction(env: RuntimeProbeEnv): Promise<ScriptRuntimeKind>
 }
 
 const CPU_GAS_REASON = 'Script aborted: exceeded 250ms synchronous CPU limit.';
+const SLICE_WALL_REASON = 'Script aborted: no browser call or result within 5s.';
 const WALL_LIMIT_REASON = 'Script aborted: exceeded 60s wall-clock limit.';
 const STARTUP_TIMEOUT_REASON = 'Script aborted: startup timed out.';
-const RSS_MONITOR_REASON = 'Script aborted: subprocess memory could not be monitored.';
+const MONITOR_REASON = 'Script aborted: subprocess could not be monitored.';
 const RSS_LIMIT_REASON = 'Script aborted: exceeded 96 MiB memory limit.';
 const OOM_REASON = 'Script aborted: exceeded memory limit.';
 const UNEXPECTED_EXIT_REASON = 'Script aborted: JavaScript subprocess terminated unexpectedly.';
 const SPAWN_FAILED_REASON = 'Script aborted: failed to start isolated JavaScript subprocess.';
 const DISPLACED_REASON = 'The user took control of the page.';
+const SCRIPT_WAIT_ERROR = 'browser.wait takes { text }, { gone } or milliseconds.';
 const FRAME_LIMIT_REASON = `Script aborted: exceeded ${SCRIPT_IPC_MAX_RESULT_BYTES}-byte IPC frame limit.`;
 const CALL_LIMIT_REASON = `Script aborted: exceeded ${BROWSER_MAX_SCRIPT_CALLS}-call limit.`;
 const INVALID_FRAME_REASON = 'Script aborted: invalid subprocess frame.';
@@ -777,21 +783,31 @@ function fitScriptBlock(text: string, cap: number, marker: string): string {
 	return bytes.toString('utf8', 0, end) + marker;
 }
 
-function formatScriptOutcome(outcome: ScriptOutcome): string {
+const TIMED_WAIT_NOTE =
+	'\nNote: actions auto-settle; timed waits only pace polling. If still loading, use browser.wait({ gone }) or browser.wait({ text }).';
+
+type TimedWaits = { count: number; ms: number };
+
+function formatScriptOutcome(outcome: ScriptOutcome, { count, ms }: TimedWaits, stoppedLoads: number): string {
 	const { result, calls, logs: logState, durationMs } = outcome;
 	const logs = logState._tag === 'Empty' ? '' : '\nLogs:\n' + logState.block;
+	const waits = `${count} timed wait${count === 1 ? '' : 's'} ${(ms / 1000).toFixed(2)}s`;
+	const note = (count === 0 ? '' : TIMED_WAIT_NOTE) + (stoppedLoads === 0 ? '' : '\nNote: ' + STOPPED_LOAD_NOTICE);
 	if (result._tag !== 'Ok') {
 		const detail =
 			result._tag === 'Thrown'
 				? `: ${result.name}${result.code === undefined ? '' : ' [' + result.code + ']'}: ${result.message}`
 				: `${result.op === undefined ? '' : ' browser.' + result.op}: ${result.reason}`;
 		return fitScriptBlock(
-			`Script stopped at call #${calls}${detail}` + logs,
+			`Script stopped at call #${calls}${count === 0 ? '' : ` (${waits})`}${detail}` + note + logs,
 			SCRIPT_MAX_OUTPUT_BYTES,
 			'\n...[output truncated]'
 		);
 	}
-	const header = `Script ok (${calls} call${calls === 1 ? '' : 's'}, ${(durationMs / 1000).toFixed(2)}s)` + logs;
+	const header =
+		`Script ok (${calls} call${calls === 1 ? '' : 's'}, ${(durationMs / 1000).toFixed(2)}s${count === 0 ? '' : `; ${waits}`})` +
+		note +
+		logs;
 	if (result.value === undefined) {
 		return header;
 	}
@@ -804,46 +820,87 @@ function formatScriptOutcome(outcome: ScriptOutcome): string {
 
 const RSS_PLATFORM = process.platform;
 const RSS_POLL_MS = RSS_PLATFORM === 'linux' ? SCRIPT_RSS_POLL_LINUX_MS : SCRIPT_RSS_POLL_OTHER_MS;
-const RSS_SAMPLE_OPTIONS = { timeout: 500, killSignal: 'SIGKILL', windowsHide: true } as const;
 
-async function startRssPoller(pid: number, signal: AbortSignal, stop: (reason: string) => void): Promise<void> {
+// EDGE_CASE: An aborted execFile rejects before its child has exited.
+async function sampleOutput(
+	file: string,
+	args: readonly string[],
+	timeout: number,
+	signal: AbortSignal
+): Promise<string> {
+	const running = exec(file, args, { signal, timeout, killSignal: 'SIGKILL', windowsHide: true });
+	const closed = new Promise((resolve) => running.child.once('close', resolve));
+	try {
+		return (await running).stdout;
+	} finally {
+		await closed;
+	}
+}
+
+type Sample = { readonly _tag: 'Sample'; readonly rssBytes: number; readonly cpuMs: number };
+type ProcessSample = typeof NONE | Sample;
+
+// EDGE_CASE: An exited but unreaped process reports no resident memory.
+function processSample(rssBytes: number, cpuMs: number): ProcessSample {
+	return rssBytes > 0 ? { _tag: 'Sample', rssBytes, cpuMs } : NONE;
+}
+
+async function sampleProcess(pid: number, signal: AbortSignal): Promise<ProcessSample> {
+	if (RSS_PLATFORM === 'linux') {
+		const status = await readFile(`/proc/${pid}/status`, { encoding: 'utf8', signal });
+		const stat = await readFile(`/proc/${pid}/stat`, { encoding: 'utf8', signal });
+		const rss = /^VmRSS:\s+(\d+) kB$/m.exec(status);
+		// EDGE_CASE: The command name may hold spaces and parentheses, so the match runs to its last one.
+		const ticks = /^\d+ \(.*\) \S(?: -?\d+){10} (\d+) (\d+) /s.exec(stat);
+		// EDGE_CASE: /proc counts CPU time in USER_HZ ticks, 100 a second on every architecture Node supports.
+		return rss && ticks ? processSample(Number(rss[1]) * 1024, (Number(ticks[1]) + Number(ticks[2])) * 10) : NONE;
+	}
+	if (RSS_PLATFORM === 'win32') {
+		// EDGE_CASE: A cast turns a $null CPU time into 0, but its .Ticks prints nothing and fails the match.
+		const query = `$ErrorActionPreference = 'Stop'; $p = Get-Process -Id ${pid}; $p.WorkingSet64; $p.TotalProcessorTime.Ticks`;
+		// EDGE_CASE: A cold PowerShell start often takes more than 500 ms.
+		const stdout = await sampleOutput(
+			'powershell.exe',
+			['-NoProfile', '-NonInteractive', '-Command', query],
+			2_000,
+			signal
+		);
+		const fields = /^\s*(\d+)\s+(\d+)\s*$/.exec(stdout);
+		return fields ? processSample(Number(fields[1]), Math.round(Number(fields[2]) / 10_000)) : NONE;
+	}
+	const stdout = await sampleOutput('ps', ['-o', 'rss=,time=', '-p', String(pid)], 500, signal);
+	const fields = /^\s*(\d+)\s+(\d+):(\d+\.\d+)\s*$/.exec(stdout);
+	return fields
+		? processSample(Number(fields[1]) * 1024, Math.round((Number(fields[2]) * 60 + Number(fields[3])) * 1000))
+		: NONE;
+}
+
+type StepMark = number | typeof NONE;
+
+async function startProcessSampler(
+	pid: number,
+	signal: AbortSignal,
+	currentStep: () => StepMark,
+	onSample: (sample: Sample, step: StepMark) => void,
+	stop: (reason: string) => void
+): Promise<void> {
 	const cancel = asSignal(signal);
 	let misses = 0;
 	while (checkCancel(cancel, 'Script').isOk()) {
-		const sampled = await Result.tryPromise(async function getRss() {
-			if (RSS_PLATFORM === 'linux') {
-				const status = await readFile(`/proc/${pid}/status`, 'utf8');
-				return Number(/^VmRSS:\s+(\d+) kB$/m.exec(status)?.[1]) * 1024;
-			}
-			const { stdout } =
-				RSS_PLATFORM === 'win32'
-					? await exec(
-							'powershell.exe',
-							['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).WorkingSet64`],
-							RSS_SAMPLE_OPTIONS
-						)
-					: await exec('ps', ['-o', 'rss=', '-p', String(pid)], RSS_SAMPLE_OPTIONS);
-			return Number.parseInt(stdout, 10) * (RSS_PLATFORM === 'win32' ? 1 : 1024);
-		});
+		const step = currentStep();
+		const sample = (await Result.tryPromise(() => sampleProcess(pid, signal))).unwrapOr(NONE);
 		if (checkCancel(cancel, 'Script').isErr()) {
 			return;
 		}
-		if (sampled.isOk() && isFiniteNumber(sampled.value) && sampled.value > 0) {
+		if (sample._tag === 'Sample') {
 			misses = 0;
-			if (sampled.value > SCRIPT_RSS_LIMIT_BYTES) {
-				stop(RSS_LIMIT_REASON);
+			onSample(sample, step);
+		} else {
+			if (signalProcess(pid, 0)._tag === 'ConfirmedDead') {
 				return;
 			}
-		} else {
-			try {
-				process.kill(pid, 0);
-			} catch (error) {
-				if (errorCode(error) === 'ESRCH') {
-					return;
-				}
-			}
 			if (++misses === 3) {
-				stop(RSS_MONITOR_REASON);
+				stop(MONITOR_REASON);
 				return;
 			}
 		}
@@ -857,7 +914,7 @@ type Completion = 'Step' | 'None';
 type PresentationError = 'Classify' | 'Preserve';
 type TaskKind =
 	| { readonly _tag: 'Read'; readonly complete: Completion }
-	| { readonly _tag: 'Action'; readonly resume: 'Full' | 'None' }
+	| { readonly _tag: 'Action' }
 	| {
 			readonly _tag: 'Settle';
 			readonly startedAfter: Resume;
@@ -869,7 +926,9 @@ type PreparedAction = {
 	readonly policy: SettlePolicy;
 	readonly dispatch: Result<
 		| Exclude<StepOutcome, { _tag: 'NextPrompt' | 'Completed' }>
-		| { readonly _tag: 'Completed'; readonly presentationError: PresentationError },
+		| (Omit<Extract<StepOutcome, { _tag: 'Completed' }>, 'reply'> & {
+				readonly presentationError: PresentationError;
+		  }),
 		BrowserError
 	>;
 };
@@ -942,9 +1001,16 @@ function terminalOf(error: BrowserError | BridgeError): Terminal {
 	return error._tag === 'Catchable' || error._tag === 'Uncatchable' ? Result.ok() : Result.err(error);
 }
 
+type SliceCpu = { readonly _tag: 'Unmeasured' } | { readonly _tag: 'Measured'; readonly fromMs: number };
+
 type RunPhase =
 	| { readonly _tag: 'Starting' }
-	| { readonly _tag: 'Executing'; readonly gas: ReturnType<typeof setTimeout> }
+	| {
+			readonly _tag: 'Executing';
+			readonly step: number;
+			readonly backstop: ReturnType<typeof setTimeout>;
+			readonly cpu: SliceCpu;
+	  }
 	| { readonly _tag: 'Awaiting' }
 	| { readonly _tag: 'Draining' }
 	| { readonly _tag: 'Finalizing' };
@@ -980,6 +1046,7 @@ async function runIsolatedScript(input: ScriptRunInput): Promise<{
 	const finishing = Promise.withResolvers<Exit>();
 	const project = input.textProjector.project;
 	let phase: RunPhase = { _tag: 'Starting' };
+	let steps = 0;
 	const record: RunCounters = {
 		accepted: 0,
 		started: 0,
@@ -991,13 +1058,28 @@ async function runIsolatedScript(input: ScriptRunInput): Promise<{
 		return phase._tag === 'Finalizing';
 	}
 	function transition(next: RunPhase): void {
-		if (phase._tag === 'Executing') {
-			clearTimeout(phase.gas);
+		if (phase._tag === 'Executing' && (next._tag !== 'Executing' || next.step !== phase.step)) {
+			clearTimeout(phase.backstop);
 		}
 		phase = next;
 	}
 	function execute(): void {
-		transition({ _tag: 'Executing', gas: setTimeout(() => stop(CPU_GAS_REASON), SCRIPT_CPU_GAS_MS) });
+		const backstop = setTimeout(() => stop(SLICE_WALL_REASON), SCRIPT_SLICE_WALL_MS);
+		transition({ _tag: 'Executing', step: ++steps, backstop, cpu: { _tag: 'Unmeasured' } });
+	}
+	function currentStep(): StepMark {
+		return phase._tag === 'Executing' ? phase.step : NONE;
+	}
+	function onSample({ rssBytes, cpuMs }: Sample, step: StepMark): void {
+		if (rssBytes > SCRIPT_RSS_LIMIT_BYTES) {
+			stop(RSS_LIMIT_REASON);
+		} else if (phase._tag === 'Executing' && phase.step === step) {
+			if (phase.cpu._tag === 'Unmeasured') {
+				transition({ ...phase, cpu: { _tag: 'Measured', fromMs: cpuMs } });
+			} else if (cpuMs - phase.cpu.fromMs >= SCRIPT_CPU_GAS_MS) {
+				stop(CPU_GAS_REASON);
+			}
+		}
 	}
 	function finalize(exit: Exit): void {
 		if (finalized()) {
@@ -1182,7 +1264,10 @@ async function runIsolatedScript(input: ScriptRunInput): Promise<{
 		},
 		(error) => failed(hostDefect(error))
 	);
-	const rss = child.target._tag === 'None' ? Promise.resolve() : startRssPoller(child.target.pid, scope.signal, stop);
+	const sampler =
+		child.target._tag === 'None'
+			? Promise.resolve()
+			: startProcessSampler(child.target.pid, scope.signal, currentStep, onSample, stop);
 	void child.exited.then(function exited(exit) {
 		if (!finalized() && (phase._tag !== 'Draining' || exit !== 'Clean')) {
 			failed(shellFailure(child.stderr()));
@@ -1193,7 +1278,7 @@ async function runIsolatedScript(input: ScriptRunInput): Promise<{
 	}
 
 	const { exit, cleanup, stderr } = await child.reap(await finishing.promise);
-	const [late] = await Promise.all([calls, rss, displaced]);
+	const [late] = await Promise.all([calls, sampler, displaced]);
 	return done(exit, mergeCleanupErrors(cleanup, late), stderr);
 }
 
@@ -1277,7 +1362,7 @@ function classifyBrowserError(error: BrowserError, job: JobRuntime): BrowserErro
 			if (travelled) {
 				job.writeGate.completeStep();
 			}
-			return error._tag === 'PageChanged'
+			return isDocumentReplaced(error)
 				? catchable('StaleOrChanged', error.message, OBSERVE_HINT)
 				: catchable('Refused', error.message);
 		default:
@@ -1313,6 +1398,7 @@ export function createScriptCommandRunner(deps: {
 		job,
 		shared
 	}: Parameters<ScriptCommandRunner['runScript']>[0]): Promise<Result<PresentedCommandReply, BrowserError>> {
+		const loadsBefore = page.stoppedLoads();
 		const cancel = asSignal(job.writeGate.signal);
 		const live = checkCancel(cancel, 'Script').andThen(() => job.checkCurrent());
 		if (live.isErr()) {
@@ -1357,6 +1443,8 @@ export function createScriptCommandRunner(deps: {
 			return 'Accepted';
 		}
 
+		const timedWaits: TimedWaits = { count: 0, ms: 0 };
+
 		async function finalizeRun(
 			outcome: ScriptOutcome
 		): Promise<Result<Extract<PresentedCommandReply, { readonly _tag: 'Reply' | 'Report' }>, BrowserError>> {
@@ -1368,7 +1456,11 @@ export function createScriptCommandRunner(deps: {
 					? aborted('Waiting for the browser dialog and suspended operation.')
 					: result;
 			const summary: BrowserText = {
-				output: formatScriptOutcome({ ...outcome, result: presented }),
+				output: formatScriptOutcome(
+					{ ...outcome, result: presented },
+					timedWaits,
+					page.stoppedLoads() - loadsBefore
+				),
 				factInserts: []
 			};
 			job.writeGate.setPartialOutput(summary.output);
@@ -1725,7 +1817,7 @@ export function createScriptCommandRunner(deps: {
 							case 'Completed':
 								return settleDialog(
 									resume,
-									resume._tag === 'Answered' && task.resume === 'Full' ? policy : NONE,
+									resume._tag === 'Answered' && outcome.settle === 'Owed' ? policy : NONE,
 									'None',
 									outcome.presentationError
 								);
@@ -1763,12 +1855,8 @@ export function createScriptCommandRunner(deps: {
 			}
 
 			function strictStep(step: Exclude<ActStep, { _tag: 'ActDialog' }>): Promise<BridgeResult<ScriptData>> {
-				const resume =
-					step._tag === 'ActWait' || step._tag === 'ActTabSwitch' || step._tag === 'ActScrollEdge'
-						? 'Full'
-						: 'None';
 				return finishTask(
-					startTask({ _tag: 'Action', resume }, function perform(signal) {
+					startTask({ _tag: 'Action' }, function perform(signal) {
 						return Result.gen(async function* () {
 							const policy = yield* Result.await(shared.prepareStep(step, job, signal));
 							if (!allowsStep(yield* liveAllowance(), step._tag)) {
@@ -1796,7 +1884,7 @@ export function createScriptCommandRunner(deps: {
 										? 'Classify'
 										: 'Preserve';
 									job.writeGate.completeStep();
-									return { _tag: 'Completed', presentationError };
+									return { _tag: 'Completed', settle: outcome.settle, presentationError };
 								})
 							});
 						});
@@ -1941,12 +2029,27 @@ export function createScriptCommandRunner(deps: {
 						return strictStep({ _tag: 'ActForward' });
 					case 'reload':
 						return strictStep({ _tag: 'ActReload' });
-					case 'wait':
-						return decodedStep(
-							'wait',
-							{ milliseconds: args[0] },
-							'wait milliseconds must be between 0 and 10000.'
-						);
+					case 'wait': {
+						const [until] = args;
+						const input = isFiniteNumber(until)
+							? Result.ok({ milliseconds: until })
+							: isRecord(until) && !Object.hasOwn(until, 'milliseconds')
+								? Result.ok(until)
+								: Result.err(SCRIPT_WAIT_ERROR);
+						const decoded = yield* input
+							.andThen(scriptActions.wait)
+							.mapError((error) => invalid(error === WAIT_FORM_ERROR ? SCRIPT_WAIT_ERROR : error));
+						if (decoded.until._tag !== 'Time') {
+							return strictStep(decoded);
+						}
+						const started = performance.now();
+						const waited = await strictStep(decoded);
+						if (waited.isOk()) {
+							timedWaits.count += 1;
+							timedWaits.ms += performance.now() - started;
+						}
+						return waited;
+					}
 					case 'keypress':
 						return decodedStep(
 							'keypress',

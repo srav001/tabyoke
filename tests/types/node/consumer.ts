@@ -1,8 +1,10 @@
 import { Effect } from 'effect';
-import type * as root from 'tabyoke';
+import * as root from 'tabyoke';
 import * as effect from 'tabyoke/effect';
 
 export type Consumer = [typeof root, typeof effect];
+
+export const hostRefusal = new root.RefusedError({ message: 'Denied.' });
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 type Expect<T extends true> = T;

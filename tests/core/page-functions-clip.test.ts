@@ -1,5 +1,5 @@
-import type { Page } from 'playwright-core';
-import { expect, test } from 'vite-plus/test';
+import type { Browser, Page } from 'playwright-core';
+import { beforeAll, describe, expect, onTestFinished, test } from 'vite-plus/test';
 
 import type { FindInPageResult, FindRefResult, RefCandidate, ResolveRefResult } from '../../src/core/browser-wire.ts';
 import { nativeInitScript, pageCall } from '../../src/generated/injected-sources.ts';
@@ -58,11 +58,6 @@ function zoom11(html: string) {
 	return `<div style="zoom: 1.1">${html}</div>`;
 }
 
-// EDGE_CASE: Headless hides scrollbars by default; only scrollbar cases show them, as they reflow iframes.
-const styledScrollbars = ['--blink-settings=hideScrollbars=false'];
-// EDGE_CASE: macOS overlays its native scrollbars, which would leave no gutter.
-const nativeScrollbars = [...styledScrollbars, '--disable-features=OverlayScrollbar,OverlayScrollbars'];
-
 // EDGE_CASE: The span ends 1/64 to 1/32 CSS px before its text does, so Chromium paints an ellipsis.
 function truncated(scale: number) {
 	return `<button style="border: 0; padding: 0; transform-origin: top left">
@@ -102,7 +97,17 @@ const mirroredTwice = `<div style="transform: scaleY(-1)">${mirrored('transform:
 	'border-top-width'
 )}</div>`;
 
-const cases: { name: string; html: string; visible: boolean; args?: string[] }[] = [
+// EDGE_CASE: Headless hides scrollbars by default; only scrollbar cases show them, as they reflow iframes.
+const showScrollbars = '--blink-settings=hideScrollbars=false';
+const launches = {
+	plain: [],
+	styledScrollbars: [showScrollbars],
+	// EDGE_CASE: macOS overlays its native scrollbars, which would leave no gutter.
+	nativeScrollbars: [showScrollbars, '--disable-features=OverlayScrollbar,OverlayScrollbars'],
+	doubleDensity: ['--force-device-scale-factor=2']
+} satisfies Record<string, string[]>;
+
+const cases: { name: string; html: string; visible: boolean; launch?: keyof typeof launches }[] = [
 	{ name: 'scaled iframe', html: scaled, visible: true },
 	{ name: 'unscaled iframe', html: frame(buttons, 1, 400, 160), visible: true },
 	{
@@ -134,19 +139,19 @@ const cases: { name: string; html: string; visible: boolean; args?: string[] }[]
 	{
 		name: 'zoomed RTL styled scrollbar leaves Save visible',
 		html: zoom11(styledScroller),
-		args: styledScrollbars,
+		launch: 'styledScrollbars',
 		visible: true
 	},
 	{
 		name: 'zoomed RTL native scrollbar leaves Save visible',
 		html: zoom11(rtlScroller('')),
-		args: nativeScrollbars,
+		launch: 'nativeScrollbars',
 		visible: true
 	},
 	{
 		name: 'RTL styled scrollbar inside a zoomed iframe leaves Save visible',
 		html: zoom11(frame(styledScroller, 1, 400, 160)),
-		args: styledScrollbars,
+		launch: 'styledScrollbars',
 		visible: true
 	}
 ];
@@ -206,7 +211,7 @@ cases.push(
 	{
 		name: 'zoomed collapsed cell on a 2x screen leaves flush-left Save visible',
 		html: zoomedCell(1.1, 2, 'left', '120px'),
-		args: ['--force-device-scale-factor=2'],
+		launch: 'doubleDensity',
 		visible: true
 	},
 	{
@@ -230,7 +235,7 @@ cases.push(
 	{
 		name: 'reserved gutter of hidden overflow clips Save',
 		html: `<div style="width: 36px; overflow: hidden; scrollbar-gutter: stable">${save}</div>`,
-		args: nativeScrollbars,
+		launch: 'nativeScrollbars',
 		visible: false
 	}
 );
@@ -247,63 +252,70 @@ async function actionable(page: Page, name: string, epoch: number) {
 	return (await page.evaluate<ResolveRefResult>(pageCall('resolveRef', [target, 'Strict'])))._tag === 'Resolved';
 }
 
-test.each(cases)('uses the frame aperture without losing other clipping: $name', async ({ html, visible, args }) => {
-	const browser = await launchFixtureChromium(args);
-	try {
-		const page = await browser.newPage();
-		await page.addInitScript(nativeInitScript());
-		await page.goto('about:blank');
-		await page.setContent(`<!doctype html><body style="margin: 0">${html}`);
-
-		const digest = await page.evaluate<{ refs: readonly RefCandidate[] }>(
-			pageCall('pageDigest', [null, { _tag: 'Sample', epoch: 1, sample: 1, acceptedSample: 0 }, true])
-		);
-		const names = digest.refs.map((ref) => ref.name);
-		expect.soft(names.includes('Save')).toBe(visible);
-		expect.soft(await actionable(page, 'Save', 2)).toBe(visible);
-		expect.soft(names).not.toContain('Past edge');
-		expect(await actionable(page, 'Past edge', 3)).toBe(false);
-	} finally {
-		await browser.close();
-	}
-});
-
 const words = `<button>Check<strong>out</strong></button>
 <p><span>Price</span> <span>$5</span></p>
 <p>Line<br>break</p>
 <div>call(<em>a</em><em>,</em> b)</div>
 <p>${'long '.repeat(100)}needle ${'tail '.repeat(100)}</p>`;
 
-test('finds words that inline tags split, keeps real spaces, and returns the context around a match', async () => {
-	const browser = await launchFixtureChromium();
-	try {
+// PERF: A browser per case spends seconds launching and closing under load, outside what the test budget covers.
+describe.each(Object.entries(launches))('%s', (launch, args) => {
+	let browser: Browser;
+	beforeAll(async () => {
+		browser = await launchFixtureChromium(args);
+		return () => browser.close();
+	});
+
+	async function openPage(html: string) {
 		const page = await browser.newPage();
+		onTestFinished(() => page.close());
 		await page.addInitScript(nativeInitScript());
 		await page.goto('about:blank');
-		await page.setContent(`<!doctype html><body>${words}`);
-		function find(query: string) {
-			return page.evaluate<FindInPageResult>(pageCall('findInPage', [{ query, scroll: false }]));
+		await page.setContent(html);
+		return page;
+	}
+
+	test.each(cases.filter((item) => (item.launch ?? 'plain') === launch))(
+		'uses the frame aperture without losing other clipping: $name',
+		async ({ html, visible }) => {
+			const page = await openPage(`<!doctype html><body style="margin: 0">${html}`);
+
+			const digest = await page.evaluate<{ refs: readonly RefCandidate[] }>(
+				pageCall('pageDigest', [null, { _tag: 'Sample', epoch: 1, sample: 1, acceptedSample: 0 }, true])
+			);
+			const names = digest.refs.map((ref) => ref.name);
+			expect.soft(names.includes('Save')).toBe(visible);
+			expect.soft(await actionable(page, 'Save', 2)).toBe(visible);
+			expect.soft(names).not.toContain('Past edge');
+			expect(await actionable(page, 'Past edge', 3)).toBe(false);
 		}
-		const counts: Record<string, number> = {};
-		for (const query of ['Checkout', 'Check out', 'out', 'Price $5', 'Price$5', 'Linebreak', 'call(a, b)']) {
-			counts[query] = (await find(query)).count;
-		}
-		expect(counts).toEqual({
-			Checkout: 1,
-			'Check out': 1,
-			out: 1,
-			'Price $5': 1,
-			Price$5: 0,
-			Linebreak: 0,
-			'call(a, b)': 1
+	);
+
+	if (launch === 'plain') {
+		test('finds words that inline tags split, keeps real spaces, and returns the context around a match', async () => {
+			const page = await openPage(`<!doctype html><body>${words}`);
+			function find(query: string) {
+				return page.evaluate<FindInPageResult>(pageCall('findInPage', [{ query, scroll: false }]));
+			}
+			const counts: Record<string, number> = {};
+			for (const query of ['Checkout', 'Check out', 'out', 'Price $5', 'Price$5', 'Linebreak', 'call(a, b)']) {
+				counts[query] = (await find(query)).count;
+			}
+			expect(counts).toEqual({
+				Checkout: 1,
+				'Check out': 1,
+				out: 1,
+				'Price $5': 1,
+				Price$5: 0,
+				Linebreak: 0,
+				'call(a, b)': 1
+			});
+			const [checkout] = (await find('Checkout')).matches;
+			const box = await page.locator('button').boundingBox();
+			expect([checkout?.text, checkout?.at, checkout?.visible]).toEqual(['Checkout', 0, true]);
+			expect(Math.abs(checkout!.x! - (box!.x + box!.width / 2))).toBeLessThanOrEqual(2);
+			const [needle] = (await find('needle')).matches;
+			expect([needle?.text.length, needle?.at]).toEqual([1006, 500]);
 		});
-		const [checkout] = (await find('Checkout')).matches;
-		const box = await page.locator('button').boundingBox();
-		expect([checkout?.text, checkout?.at, checkout?.visible]).toEqual(['Checkout', 0, true]);
-		expect(Math.abs(checkout!.x! - (box!.x + box!.width / 2))).toBeLessThanOrEqual(2);
-		const [needle] = (await find('needle')).matches;
-		expect([needle?.text.length, needle?.at]).toEqual([1006, 500]);
-	} finally {
-		await browser.close();
 	}
 });

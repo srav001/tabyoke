@@ -7,7 +7,7 @@ import { createBrowserTabs, SITE_STORAGE_TYPES } from '../cdp/tabs.ts';
 import type { TabRecord as BrowserTabRecord } from '../cdp/tabs.ts';
 import type { CleanupStack } from '../core/cleanup.ts';
 import { createCleanupStack } from '../core/cleanup.ts';
-import type { CursorPacing, OperationAllowance } from '../core/config.ts';
+import type { AgentOverlayPolicy, CursorPacing, OperationAllowance } from '../core/config.ts';
 import { DEFAULT_VIEWPORT, NAVIGATION_RESPONSE_TIMEOUT_MS } from '../core/constants.ts';
 import { NONE, UNSUPPORTED, feed, io, listen } from '../core/driver-support.ts';
 import type {
@@ -51,6 +51,7 @@ export type { Instrumentation } from './boundary.ts';
 export { requireInstrumentation } from './boundary.ts';
 
 const UNPROBED = { _tag: 'Unneeded' } as const;
+const NO_OVERLAY: AgentOverlayPolicy = { pointer: 'Off', edge: 'Off' };
 const PAGE_ADDRESS = /^(?:https?|about):/;
 
 function decodeWindowOpen({ url }: JsonRecord) {
@@ -287,7 +288,10 @@ function makeBrowserDriver(
 				return available;
 			}
 			const prepared = tab.value;
-			const input = inputOwner(prepared, cursorPacing, (step) =>
+			// EDGE_CASE: A borrowed page belongs to its caller, so nothing is drawn on it.
+			const { pointer, edge } = ctx.policy;
+			const overlay = origin._tag === 'Borrowed' ? NO_OVERLAY : { pointer, edge };
+			const input = inputOwner(prepared, cursorPacing, overlay, (step) =>
 				tabs.presentCursor(record, step, () => cursorIcon(pageEvaluate(prepared.page), step.point))
 			);
 			let chooser: Live['chooser'] = UNSUPPORTED;

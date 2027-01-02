@@ -19,6 +19,8 @@ refused.
 | `version`                | `1`. Required.                                                                                       |
 | `connection`             | `Launch`, `Attach` or `ConsentAttach`. Required.                                                     |
 | `defaultScreenshot`      | `"None"` (default) or `"Auto"`.                                                                      |
+| `pointer`                | `"Off"` (default) or `"Animated"`: a pointer in the page that glides to each target before acting.   |
+| `edge`                   | `"Off"` (default), `"Thin"` or `"Bold"`: a glow on the page edges while the agent drives it.         |
 | `maxSteps`               | Whole number, 1 or more, of browser steps a session may take before it refuses more. Default: `320`. |
 | `allowedUploadDirs`      | Folders uploads may read from. Empty (default) means uploads are denied.                             |
 | `sharedUploadStagingDir` | Existing absolute folder for group-readable upload staging. Default: private.                        |
@@ -102,6 +104,8 @@ driver source such as the [Playwright adapter](playwright.md). Only `ConfigFile`
 | ------------------- | -------------------- | ---------------------------------------------------------- |
 | `signal`            | none                 | Cancels session creation.                                  |
 | `defaultScreenshot` | file value or `None` | `None` or `Auto`.                                          |
+| `pointer`           | file value or `Off`  | `Animated` draws a pointer; see its time cost below.       |
+| `edge`              | file value or `Off`  | `Thin` or `Bold` glow while the agent drives the page.     |
 | `scripting`         | `Enabled`            | `Withheld` removes `browser_script`.                       |
 | `askUser`           | `Disabled`           | `Enabled` adds `browser_ask_user`.                         |
 | `accounting`        | shared, `maxSteps`   | Step budget, shared or per `sessionId` (`Scoped`).         |
@@ -123,6 +127,9 @@ driver source such as the [Playwright adapter](playwright.md). Only `ConfigFile`
 - Each takes `{ sessionId?, callId?, signal? }`.
 - A reply is `{ _tag: 'Done', output, url?, refs?, screenshot? }`, or `{ _tag: 'Prompt', output, url? }` when a page
   dialog is open. Answer a dialog with a `dialog` act step.
+- Actions settle before `act` returns, so the reply shows the settled page. Add a `wait` step only while that reply
+  still shows a loader: `{ action: 'wait', gone: 'Loading...' }` with its exact text, or `{ action: 'wait', text }`
+  with text that will replace it (a miss costs 10 s). `milliseconds` only paces polling.
 - `plan.tools` holds the JSON schemas to give a model, and `plan.instructions` the matching prompt text.
   `resolveSessionPlan(options)` returns the plan without opening a browser.
 - For a plugin that registers the tools itself: `mcpTools(plan)` lists them with their descriptions, and
@@ -134,9 +141,9 @@ driver source such as the [Playwright adapter](playwright.md). Only `ConfigFile`
 ### Errors
 
 Nothing above throws for an expected failure. `error._tag` names it, for example `ConfigError` (`path`, `hint`),
-`LaunchFailed` (`failure`, `stderrTail`, `hint`), `ConnectionFailed`, `Refused`, `PageChanged` (observe again),
-`Aborted` and `CommandFailed` (`cause` and `progress`). When a write's outcome is uncertain
-(`isUncertainWrite(progress)`), check the page before retrying.
+`LaunchFailed` (`failure`, `stderrTail`, `hint`), `ConnectionFailed`, `Refused` (`reason`; `DocumentReplaced` means
+observe again), `PageChanged` (observe again), `Aborted` and `CommandFailed` (`cause` and `progress`). When a write's
+outcome is uncertain (`isUncertainWrite(progress)`), check the page before retrying.
 
 ## Tools
 
@@ -190,6 +197,32 @@ Set the client up as follows. Without Node, use `bunx --bun tabyoke` as the comm
 
 The [README](../README.md#mcp-server) has each snippet. To use another config file, add
 `"--config", "/path/config.json"` to the arguments, or set `TABYOKE_CONFIG` in the server's environment.
+
+### Showing the agent's work
+
+The pointer and the edge glow are off until the config file turns them on. Each works without the other:
+
+```json
+{
+	"version": 1,
+	"connection": {
+		"_tag": "Launch",
+		"executablePath": "/usr/bin/chromium",
+		"args": ["--user-data-dir={profileDir}", "--no-first-run"],
+		"initialDisplay": "Headed"
+	},
+	"pointer": "Animated",
+	"edge": "Thin"
+}
+```
+
+Both are drawn in the page, so a screencast and a headed window show them; the model's screenshots do not, except one
+taken while a navigation is still waiting for its server or a dialog is open. Both are removed while you control the
+page, and neither is drawn on a page lent to the Playwright driver (`target: { _tag: 'Page' }`). A custom driver must
+provide `DocumentDriver.agentOverlay` (`{ _tag: 'Unsupported' }` is fine), and `cursorMarkup` is no longer exported from
+`tabyoke/browser-sources`.
+
+The overlay adds about 0.2 s per pointer action (the pointer's glide, at most 0.32 s); the edge alone adds no time.
 
 ## Script runtime
 

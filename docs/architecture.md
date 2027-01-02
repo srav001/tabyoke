@@ -67,6 +67,10 @@ A read can be cancelled without leaving work behind (`src/shared/browser-semanti
 
 A document read that succeeds is checked again: if the document changed meanwhile, it fails with `PageChanged`.
 
+A navigation or frame removal can also end an evaluation before the driver has seen it. The driver boundary marks
+that refusal with reason `DocumentReplaced`, and nothing else reads the browser's message. An abandoned read that ends
+this way, or with `PageChanged`, is not reported.
+
 ## Write gate
 
 Writes run one unit at a time (`src/core/control.ts`).
@@ -85,9 +89,16 @@ After a step, `src/core/settle.ts` waits for pending network requests to finish 
 - Clicks and fills get up to 3 s and navigations 6 s. While a navigation an action started is in flight, including
   a client redirect from the new page, the settle holds; each new document then gets the 6 s navigation budget. One
   settle is capped at 36 s: the 30 s navigation watchdog plus one navigation budget.
+- The page counts the loads that watchdog stops. An act or script reply says when the count grew while it ran.
 - Small actions use shorter quiet windows than navigations.
 - Long-running background requests stop counting after a cutoff, so polling does not hold a reply.
 - The in-page wait is cancelled explicitly. A wait that does not stop retires the document lease.
+- Condition waits (`text`, `gone`) poll the page's rendered text every 100 ms for up to 10 s and then settle like any
+  action; a condition that already held skips the settle. Timed waits wait for a page change. The deadline only ends
+  polling: no read starts while a navigation is pending, and a read already held by a navigation or dialog answers
+  rather than being aborted.
+- A dialog ends a condition wait, and the page settles once the dialog is answered. A scan that is incomplete (no body,
+  still parsing, or over the element limit) never counts as the text being gone.
 
 ## Refs
 
@@ -103,6 +114,21 @@ After a step, `src/core/settle.ts` waits for pending network requests to finish 
 against the DOM. `scripts/build-inject.mjs` turns them into strings in `src/generated/`. Each driver installs them in
 the documents of the tabs it owns, guarded so that a second install is a no-op and a half-finished one is an error.
 
+## Pointer and edge glow
+
+The `pointer` and `edge` options draw an overlay into the page; with both off nothing is sent. One page function,
+`agentOverlay` in `renderer-input.ts`, owns the `<tabyoke-agent>` host, which takes no input, which page scans skip, and
+which is raised into the top layer so that an open dialog does not cover it. The host is the last child of `<body>`,
+added once the page is parsed, because React 18 rebuilds a hydrated page over an extra node anywhere else; a page still
+parsing after 2 s is drawn on at a later operation. Turbo and htmx swap `<body>` within one document, so an observer in
+the page puts a dropped host back, once per task. Each tab's input owner draws the pointer: before a click, hover or
+drag, and before a fill or upload writes, it glides there (120 to 220 ms, bounded, in place of the pacing pause). The
+page controller alone shows and removes the overlay: on each new document while the agent drives, off while a person
+does, and off the previous tab when the selection moves. A draw that reports a failure may still have reached the page,
+so it is sent again and still removed. A close waits briefly for the removal. A screenshot conceals
+the overlay first and waits at most 150 ms for the page to answer, because a dialog or a pending navigation holds that
+reply; a screenshot taken then can show the overlay. Nothing is drawn on a page lent to the Playwright driver.
+
 ## Cancellation
 
 An `AbortSignal` only says that someone wants to stop. The code that started the work stops it physically and waits.
@@ -115,6 +141,10 @@ An `AbortSignal` only says that someone wants to stop. The code that started the
 | Read            | The read gate (above)                      |
 | Submitted write | Not interrupted; bounded by its deadline   |
 | Browser process | Process-group kill (`taskkill` on Windows) |
+
+A launched browser with a persistent profile is sent `Browser.close`, which saves its cookies, and gets 3 s to exit; one
+still running is killed and journaled as `browser_graceful_exit_missed` with the close's reply (`TimedOut`: it never
+answered, so recent cookies may be lost). One with a temporary profile is killed at once: its profile is deleted anyway.
 
 ## Drivers
 
@@ -134,7 +164,8 @@ Both share tab, input, read and mutation logic from `src/cdp/`.
 
 `browser_script` runs model code in a separate child process. The child can only ask the parent for operations in the
 session's allowance, and each one goes through the same gates as a tool call. A script is bounded by wall time (60 s),
-CPU time, memory and call count (128).
+CPU time, memory and call count (128). The CPU limit (250 ms per synchronous step) counts the child's own CPU time,
+sampled with its memory, so a busy machine does not use it up; a step with no call or result ends after 5 s of wall time.
 
 The runtime for that child is chosen without starting a process, and verified once per process by the first
 `browser_script` call.

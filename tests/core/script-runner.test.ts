@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -13,7 +13,7 @@ import { createCleanupStack } from '../../src/core/cleanup.ts';
 import type { ClipboardReadBundle, CommandScriptSharedOps, PresentedCommandReply } from '../../src/core/commands.ts';
 import { normalizePolicy } from '../../src/core/config.ts';
 import type { OperationAllowance, ResolvedSessionPolicy, ToolProfile } from '../../src/core/config.ts';
-import { BROWSER_MAX_SCRIPT_CALLS, BROWSER_TOOL_IDS } from '../../src/core/constants.ts';
+import { BROWSER_MAX_SCRIPT_CALLS, BROWSER_TOOL_IDS, SCRIPT_RSS_POLL_OTHER_MS } from '../../src/core/constants.ts';
 import { createWriteGate } from '../../src/core/control.ts';
 import type { JobRuntime, PromptLookup, SessionReply } from '../../src/core/control.ts';
 import type {
@@ -29,10 +29,13 @@ import {
 	CleanupFailedError,
 	cleanupFailures,
 	cleanupOf,
+	driverFailure,
 	extractCleanupFailure,
 	NONE_CLEANUP,
+	PAGE_CHANGED_MESSAGE,
 	PageChangedError,
-	refusedError
+	refusedError,
+	WAIT_TIMEOUT_MESSAGES
 } from '../../src/core/errors.ts';
 import type { BrowserError, DriverError } from '../../src/core/errors.ts';
 import type { JsonRecord, JsonValue } from '../../src/core/format.ts';
@@ -209,7 +212,7 @@ test('concurrent default callers join one verified runtime decision', async () =
 
 const URL = 'https://example.test/';
 const DOCUMENT = fixtureDocument();
-const ACTION_DONE = { _tag: 'Completed', reply: { output: 'done', factInserts: [] } } as const;
+const ACTION_DONE = { _tag: 'Completed', reply: { output: 'done', factInserts: [] }, settle: 'Done' } as const;
 const SAMPLE: AdaptiveObservation = {
 	document: DOCUMENT,
 	publication: { _tag: 'Evidence' },
@@ -458,6 +461,28 @@ test('a script observe projects its URL through the host text projector exactly 
 	expect(returned(await f.run(`return (await browser.observe()).url === ${JSON.stringify(URL + '|t')};`))).toBe(true);
 });
 
+test('a script catches a refusal that reports a replaced document as StaleOrChanged', async () => {
+	const f = fixture();
+	vi.spyOn(f.shared, 'observe').mockResolvedValue(
+		Result.err(driverFailure(new Error('Inspected target navigated or closed')))
+	);
+	const result = await f.run(
+		'try { await browser.observe(); } catch (error) { return [error.code, error.message, error.hint]; }'
+	);
+	expect(returned(result)).toEqual([
+		'StaleOrChanged',
+		PAGE_CHANGED_MESSAGE,
+		'Call browser.observe() before retrying.'
+	]);
+});
+
+function timedMs(step: ActStep): number {
+	if (step._tag !== 'ActWait' || step.until._tag !== 'Time') {
+		throw new Error('Expected a timed wait');
+	}
+	return step.until.milliseconds;
+}
+
 function failure<T, E>(result: Result<T, E>): E {
 	if (result.isErr()) {
 		return result.error;
@@ -685,37 +710,42 @@ test.each([127, 128, 129])('script concurrent call budget: %i', async (n) => {
 	expect(f.prompt.listenerCount()).toBe(0);
 });
 
-test.each([false, true])('script-resume-while-next-call-pending: spinning=%s', async (spinning) => {
-	const f = fixture();
-	let began = 0;
-	f.shared.runStep = async function wait(step, _, __, cancel) {
-		if (step._tag !== 'ActWait' || cancel._tag !== 'Signal') {
-			throw new Error('Expected owned wait');
-		}
-		began = performance.now();
-		return sleep(step.milliseconds, undefined, { signal: cancel.signal }).then(
-			() => Result.ok(ACTION_DONE),
-			() => Result.err(abortedError('Read', 'wait cancelled'))
-		);
-	};
-	const result = await f.run(`
+test.each([false, true])(
+	'script-resume-while-next-call-pending: spinning=%s',
+	async (spinning) => {
+		const f = fixture();
+		let began = 0;
+		f.shared.runStep = async function wait(step, _, __, cancel) {
+			if (step._tag !== 'ActWait' || cancel._tag !== 'Signal') {
+				throw new Error('Expected owned wait');
+			}
+			began = performance.now();
+			return sleep(timedMs(step), undefined, { signal: cancel.signal }).then(
+				() => Result.ok(ACTION_DONE),
+				() => Result.err(abortedError('Read', 'wait cancelled'))
+			);
+		};
+		const result = await f.run(`
 		const first = browser.observe();
 		const later = browser.wait(1000);
 		first.then(() => { ${spinning ? 'while (true) {}' : 'return 42;'} });
 		await later; return "ok";
 	`);
-	const elapsed = performance.now() - began;
-	expect(began).toBeGreaterThan(0);
-	if (spinning) {
-		expect(shown(result)).toContain('exceeded 250ms synchronous CPU limit');
-		expect(elapsed).toBeGreaterThan(1200);
-		expect(elapsed).toBeLessThan(2500);
-	} else {
-		expect(returned(result)).toBe('ok');
-		expect(elapsed).toBeGreaterThanOrEqual(950);
-	}
-	expect(f.prompt.listenerCount()).toBe(0);
-});
+		const elapsed = performance.now() - began;
+		expect(began).toBeGreaterThan(0);
+		if (spinning) {
+			expect(shown(result)).toContain('exceeded 250ms synchronous CPU limit');
+			expect(elapsed).toBeGreaterThan(1200);
+			expect(elapsed).toBeLessThan(7000);
+		} else {
+			expect(returned(result)).toBe('ok');
+			expect(elapsed).toBeGreaterThanOrEqual(950);
+		}
+		expect(f.prompt.listenerCount()).toBe(0);
+		// EDGE_CASE: The spin is limited by CPU time, so a busy machine can outlast the default test timeout.
+	},
+	15_000
+);
 
 function lifecycleFixture(
 	runtime: ScriptRuntimeKind = EXECUTABLE,
@@ -1081,7 +1111,7 @@ test.each(['wait', 'click', 'suspended read'] as const)(
 				document,
 				activityNow: () => activity.get(),
 				subscribeActivity: (listener: (value: typeof EMPTY_ACTIVITY) => void) => activity.subscribe(listener),
-				stopNavigation: async () => Result.ok(),
+				navigationStop: { _tag: 'Available', operations: { stop: async () => Result.ok() } },
 				publish: () => Result.ok(),
 				startQuiet() {
 					waiting.resolve();
@@ -1307,7 +1337,7 @@ async function expectDrained(runtime: ScriptRuntimeKind, kind: keyof typeof TERM
 	if (kind === 'Ok') {
 		expect(returned(result)).toBe('done');
 	} else {
-		expect(shown(result)).toBe('Script stopped at call #4: Error: done');
+		expect(shown(result)).toMatch(/^Script stopped at call #4 \(2 timed waits \d+\.\d{2}s\): Error: done\nNote: /);
 	}
 }
 
@@ -1748,7 +1778,7 @@ test('script arguments keep the reference harness defaults and reject invalid op
 	).toEqual([
 		'text',
 		[
-			['InvalidArguments', 'wait milliseconds must be between 0 and 10000.'],
+			['InvalidArguments', 'milliseconds must be between 0 and 10000.'],
 			['InvalidArguments', 'url must be a non-empty string (<= 2048 chars).'],
 			['InvalidArguments', 'key must be a non-empty string (<= 50 chars).'],
 			['InvalidArguments', 'Each upload sourcePath must be a non-empty string.'],
@@ -1816,7 +1846,7 @@ test('a bridge call longer than the CPU gas is not counted as guest CPU', async 
 		if (step._tag !== 'ActWait' || cancel._tag !== 'Signal') {
 			throw new Error('Expected owned wait');
 		}
-		return sleep(step.milliseconds, undefined, { signal: cancel.signal }).then(
+		return sleep(timedMs(step), undefined, { signal: cancel.signal }).then(
 			() => Result.ok(ACTION_DONE),
 			() => Result.err(abortedError('Read', 'wait cancelled'))
 		);
@@ -2376,16 +2406,21 @@ test('deep JSON output fails with a typed refusal without exhausting the host st
 async function expectRssWatchdog(
 	runtime: ScriptRuntimeKind,
 	message: string,
-	onReady: () => Promise<void> = async () => {}
-): Promise<void> {
+	onReady: () => Promise<void>
+): Promise<number> {
 	const f = fixture(runtime);
 	const ready = logged(f, isPidLog);
-	f.shared.runStep = (_, __, ___, cancel) => untilCancelled(cancel);
+	let stoppedAt = Number.NaN;
+	f.shared.runStep = (_, __, ___, cancel) =>
+		untilCancelled(cancel).finally(() => {
+			stoppedAt = performance.now();
+		});
 	const running = f.run('');
 	await beforeExit(ready, running);
 	await onReady();
 	expect(shown(await running)).toContain(message);
 	expectReaped(checkedPid(f.snapshots[0]));
+	return stoppedAt;
 }
 
 test.skipIf(!RSS_AVAILABLE)('the RSS watch reaps a child over 96 MiB while the guest is yielded', async () => {
@@ -2394,33 +2429,188 @@ test.skipIf(!RSS_AVAILABLE)('the RSS watch reaps a child over 96 MiB while the g
 			afterFile(() => { globalThis.memory = Buffer.alloc(110 * 1024 * 1024, 0x4a); });
 			${WAIT_AND_LOG_PID}
 		`),
-		(runtime, root) =>
-			expectRssWatchdog(runtime, 'exceeded 96 MiB memory limit', () => writeFile(join(root, 'go'), ''))
+		async (runtime, root) => {
+			await expectRssWatchdog(runtime, 'exceeded 96 MiB memory limit', () => writeFile(join(root, 'go'), ''));
+		}
 	);
 });
 
-test.skipIf(process.platform !== 'darwin')(
-	'the RSS watch stops and reaps the child after three failed samples',
-	async () => {
-		await scriptedProcess(childScript(WAIT_AND_LOG_PID), async (runtime, root) => {
-			const samples = join(root, 'samples');
-			await writeFile(
-				join(root, 'ps'),
-				'#!/bin/sh\nprintf "%s\\n" miss >> ' + JSON.stringify(samples) + '\nexit 1\n',
-				{
-					mode: 0o700
-				}
+test.skipIf(process.platform !== 'darwin').each([
+	{ ps: 'fails', reply: 'exit 1' },
+	{ ps: 'omits the CPU time', reply: 'echo 1' },
+	{ ps: 'prints a CPU time without its fraction', reply: "echo '1 0:00'" }
+])('the RSS watch stops and reaps the child after three failed samples: ps $ps', async ({ reply }) => {
+	await scriptedProcess(childScript(WAIT_AND_LOG_PID), async (runtime, root) => {
+		const arm = join(root, 'arm');
+		const broken = join(root, 'broken');
+		await writeFile(
+			join(root, 'ps'),
+			`#!/bin/sh\n[ -e ${JSON.stringify(broken)} ] && { ${reply}; exit; }\necho '1 0:00.00'\n[ ! -e ${JSON.stringify(arm)} ] || : > ${JSON.stringify(broken)}\n`,
+			{ mode: 0o700 }
+		);
+		vi.stubEnv('PATH', root);
+		onTestFinished(() => void vi.unstubAllEnvs());
+		let brokenAt = Number.NaN;
+		const stoppedAt = await expectRssWatchdog(runtime, 'subprocess could not be monitored', async () => {
+			brokenAt = performance.now();
+			await writeFile(arm, '');
+			await vi.waitFor(
+				() => {
+					const asked = performance.now();
+					const armed = existsSync(broken);
+					if (!armed) {
+						brokenAt = asked;
+					}
+					expect(armed).toBe(true);
+				},
+				{ timeout: 4000, interval: 5 }
 			);
-			vi.stubEnv('PATH', root);
-			try {
-				await expectRssWatchdog(runtime, 'subprocess memory could not be monitored');
-				expect(await readFile(samples, 'utf8')).toBe('miss\n'.repeat(3));
-			} finally {
-				vi.unstubAllEnvs();
-			}
 		});
+		expect(stoppedAt - brokenAt).toBeGreaterThanOrEqual(3 * SCRIPT_RSS_POLL_OTHER_MS - 10);
+	});
+});
+
+posixTest.each([
+	{
+		slice: 'within the limit finishes',
+		work: `const from = process.cpuUsage();
+			for (let now = from; now.user + now.system < from.user + from.system + 100_000; now = process.cpuUsage()) {}
+			send({t:'done',hasValue:true,value:'resumed'});
+			process.exit(0);`,
+		expected: '"resumed"'
+	},
+	{ slice: 'beyond the limit is stopped', work: 'while (true) {}', expected: 'exceeded 250ms synchronous CPU limit' }
+])('time spent waiting for a CPU is not charged: a slice $slice', async ({ work, expected }) => {
+	await scriptedProcess(
+		childScript(`
+			send({t:'log',text:String(process.pid)});
+			process.kill(process.pid, 'SIGSTOP');
+			${work}
+		`),
+		async (runtime) => {
+			const f = fixture(runtime);
+			const stopping = logged(f, isPidLog);
+			const running = f.run('');
+			await beforeExit(stopping, running);
+			await sleep(400);
+			process.kill(checkedPid(f.snapshots[0]), 'SIGCONT');
+			expect(shown(await running)).toContain(expected);
+			expectReaped(checkedPid(f.snapshots[0]));
+		}
+	);
+});
+
+// EDGE_CASE: A sample holds the clock it read at its start, however late it replies.
+async function fakePs(root: string, start: string) {
+	const clock = join(root, 'clock');
+	const gate = join(root, 'gate');
+	const held = join(root, 'held');
+	const samples = join(root, 'samples');
+	async function set(time: string): Promise<void> {
+		await writeFile(clock + '.next', time + '\n');
+		await rename(clock + '.next', clock);
 	}
-);
+	async function lines(file: string, count: number, trigger: () => Promise<void> = async () => {}): Promise<void> {
+		const before = (await readFile(file, 'utf8')).length;
+		await trigger();
+		await vi.waitFor(
+			async () => expect((await readFile(file, 'utf8')).length).toBeGreaterThanOrEqual(before + count),
+			{ timeout: 4000, interval: 5 }
+		);
+	}
+	await set(start);
+	await writeFile(held, '');
+	await writeFile(samples, '');
+	await writeFile(
+		join(root, 'ps'),
+		`#!/bin/sh
+read clock < '${clock}'
+if [ -e '${gate}' ]; then echo >> '${held}'; while [ -e '${gate}' ]; do /bin/sleep 0.01; done; echo >> '${held}'; fi
+printf '1000 %s\\n' "$clock"
+echo >> '${samples}'
+`,
+		{ mode: 0o700 }
+	);
+	vi.stubEnv('PATH', root);
+	onTestFinished(() => void vi.unstubAllEnvs());
+	return {
+		set,
+		// EDGE_CASE: Only the third new line proves that a sample started after this call has been handled.
+		sampled: () => lines(samples, 3),
+		hold: () => lines(held, 1, () => writeFile(gate, '')),
+		// EDGE_CASE: A held sample killed at its timeout never replies, which would pass a straddle check unseen.
+		release: () => lines(held, 1, () => rename(gate, gate + '.released'))
+	};
+}
+
+test.skipIf(process.platform !== 'darwin')('the CPU limit counts the clock ps reports, not wall time', async () => {
+	const stopped = childScript(`send({t:'log',text:String(process.pid)}); process.kill(process.pid, 'SIGSTOP');`);
+	await scriptedProcess(stopped, async (runtime, root) => {
+		const ps = await fakePs(root, '0:59.99');
+		const f = fixture(runtime);
+		const ready = logged(f, isPidLog);
+		const running = f.run('');
+		const settled = vi.fn();
+		void running.then(settled);
+		await beforeExit(ready, running);
+		await ps.sampled();
+		await ps.set('1:00.23');
+		await ps.sampled();
+		expect(settled).not.toHaveBeenCalled();
+		await ps.set('1:00.24');
+		expect(shown(await running)).toContain('exceeded 250ms synchronous CPU limit');
+		expectReaped(checkedPid(f.snapshots[0]));
+	});
+});
+
+test.skipIf(process.platform !== 'darwin')('a sample that straddles two steps is dropped', async () => {
+	const stepping = childScript(`
+		send({t:'log',text:String(process.pid)});
+		afterFile(() => {
+			send({t:'call',id:1,op:'observe',args:[]});
+			process.stdin.once('data', () => {
+				send({t:'log',text:'stepped'});
+				process.kill(process.pid, 'SIGSTOP');
+			});
+		});
+	`);
+	await scriptedProcess(stepping, async (runtime, root) => {
+		const ps = await fakePs(root, '0:00.00');
+		const f = fixture(runtime);
+		const ready = logged(f, isPidLog);
+		const running = f.run('');
+		const settled = vi.fn();
+		void running.then(settled);
+		await beforeExit(ready, running);
+		// EDGE_CASE: The first sample starts before the first step, so the held one must be a later one.
+		await ps.sampled();
+		await ps.hold();
+		const stepped = logged(f, (block) => block.endsWith('stepped'));
+		await writeFile(join(root, 'go'), '');
+		await beforeExit(stepped, running);
+		await ps.set('0:00.30');
+		await ps.release();
+		await ps.sampled();
+		// EDGE_CASE: Had the held sample set this step's baseline to 0, the 300 ms clock would have ended it.
+		expect(settled).not.toHaveBeenCalled();
+		await ps.set('0:00.55');
+		expect(shown(await running)).toContain('exceeded 250ms synchronous CPU limit');
+		expectReaped(checkedPid(f.snapshots[0]));
+	});
+});
+
+test('a step that neither calls nor returns uses no CPU and ends at the 5s backstop', async () => {
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+	onTestFinished(() => void vi.useRealTimers());
+	const f = fixture();
+	const entered = logged(f, (block) => block === 'entered');
+	const running = f.run("browser.log('entered'); await new Promise(() => {});");
+	await beforeExit(entered, running);
+	// EDGE_CASE: Samples run in real time, so the idle child is measured past the CPU limit's wall duration.
+	await sleep(500);
+	await vi.advanceTimersByTimeAsync(5000);
+	expect(shown(await running)).toContain('no browser call or result within 5s');
+});
 
 posixTest('host byte decoder preserves split UTF-8 at the cap and rejects cap + 1 before parsing', async () => {
 	const footer = '"}\n';
@@ -2645,3 +2835,126 @@ test.each(['Release', 'Take'] as const)(
 		});
 	}
 );
+
+test('browser.wait takes a text condition, a gone condition or milliseconds', async () => {
+	const f = fixture();
+	const result = await f.run(`
+		await browser.wait(500);
+		await browser.wait({ text: 'a' });
+		await browser.wait({ gone: 'a' });
+		const errors = [];
+		for (const arg of [{}, { text: 'a', gone: 'b' }, 'a', undefined, 20000, { text: '' }, { milliseconds: 5 }]) {
+			try { await browser.wait(arg); } catch (error) { errors.push([error.code, error.message]); }
+		}
+		return errors;
+	`);
+	const takes = 'browser.wait takes { text }, { gone } or milliseconds.';
+	expect(returned(result)).toEqual(
+		[
+			takes,
+			takes,
+			takes,
+			takes,
+			'milliseconds must be between 0 and 10000.',
+			'text must contain 1 to 200 non-whitespace characters.',
+			takes
+		].map((message) => ['InvalidArguments', message])
+	);
+	expect(f.commands).toEqual([
+		{ _tag: 'ActWait', until: { _tag: 'Time', milliseconds: 500 } },
+		{ _tag: 'ActWait', until: { _tag: 'Shown', text: 'a' } },
+		{ _tag: 'ActWait', until: { _tag: 'Gone', text: 'a' } }
+	]);
+});
+
+test('a script reply pushes back on timed waits only', async () => {
+	const note =
+		'Note: actions auto-settle; timed waits only pace polling. If still loading, use browser.wait({ gone }) or browser.wait({ text }).';
+	const f = fixture();
+	const timed = shown(await f.run('await browser.wait(1); await browser.wait(2); browser.log("x"); return 1;'));
+	expect(timed).toMatch(/^Script ok \(2 calls, \d+\.\d{2}s; 2 timed waits \d+\.\d{2}s\)\n/);
+	expect(timed.split('\n').slice(1)).toEqual([note, 'Logs:', 'x', 'Return:', '1']);
+	const stopped = shown(await f.run('await browser.wait(1); throw new Error("boom");'));
+	expect(stopped).toMatch(
+		/^Script stopped at call #1 \(1 timed wait \d+\.\d{2}s\): Error: boom\nNote: actions auto-settle; timed waits only pace polling\.[^\n]*$/
+	);
+	const condition = shown(await f.run('await browser.wait({ text: "a" }); return 1;'));
+	expect(condition).toMatch(/^Script ok \(1 call, \d+\.\d{2}s\)\nReturn:\n1$/);
+	const failed = shown(await f.run('await browser.wait({ gone: "a" }); throw new Error("boom");'));
+	expect(failed).toBe('Script stopped at call #1: Error: boom');
+	f.shared.runStep = async () => Result.err(refusedError('The page did not answer.'));
+	const uncounted = shown(await f.run('try { await browser.wait(1); } catch {} return 1;'));
+	expect(uncounted).toMatch(/^Script ok \(1 call, \d+\.\d{2}s\)\nReturn:\n1$/);
+});
+
+test('a script reply says that a load with no response was stopped', async () => {
+	const note = 'Note: A page load got no response in 30 s and was stopped.';
+	const f = fixture();
+	let loads = 0;
+	f.page.stoppedLoads = () => loads;
+	const run = f.shared.runStep.bind(f.shared);
+	f.shared.runStep = async function stopsLoad(...args) {
+		loads += 1;
+		return run(...args);
+	};
+	const ok = shown(await f.run('await browser.wait({ text: "a" }); await browser.wait({ text: "a" }); return 1;'));
+	expect(ok.split('\n').slice(1)).toEqual([note, 'Return:', '1']);
+	const stopped = shown(await f.run('await browser.wait({ text: "a" }); throw new Error("boom");'));
+	expect(stopped).toBe('Script stopped at call #1: Error: boom\n' + note);
+	const both = shown(await f.run('await browser.wait(1); return 1;'));
+	expect(both.split('\n').slice(1)).toEqual([
+		'Note: actions auto-settle; timed waits only pace polling. If still loading, use browser.wait({ gone }) or browser.wait({ text }).',
+		note,
+		'Return:',
+		'1'
+	]);
+	const quiet = shown(await f.run('return 1;'));
+	expect(quiet).toMatch(/^Script ok \(0 calls, \d+\.\d{2}s\)\nReturn:\n1$/);
+});
+
+test.each([
+	['Owed', 1],
+	['Done', 0]
+] as const)('a dialog answered after a condition wait settles once: settle %s', async (settle, settles) => {
+	const f = fixture();
+	const settled = vi.fn(async () => Result.ok());
+	f.page.settle = settled;
+	f.shared.runStep = async function opensDialog() {
+		f.prompt.set({
+			_tag: 'Open',
+			openingId: 1,
+			prompt: {
+				// SAFETY: Synthetic prompt identity.
+				id: 1 as PromptId,
+				generation: DOCUMENT.generation,
+				kind: 'alert',
+				message: 'Saved',
+				defaultValue: '',
+				address: URL
+			}
+		});
+		return Result.ok({ ...ACTION_DONE, settle });
+	};
+	f.job.answerInline = async function answer() {
+		f.prompt.set(NONE);
+		return Result.ok({ dismissedBeforeUnload: 'No' });
+	};
+	const result = await f.run(`
+		const waited = await browser.wait({ text: 'Saved' });
+		const before = await browser.dialog('accept');
+		return [waited.ok, waited.dialog.message, before.ok];
+	`);
+	expect(returned(result)).toEqual([true, 'Saved', true]);
+	expect(settled).toHaveBeenCalledTimes(settles);
+});
+
+test('a script catches a condition wait that timed out', async () => {
+	const f = fixture();
+	f.shared.runStep = async function timedOut() {
+		return Result.err(refusedError(WAIT_TIMEOUT_MESSAGES.Gone));
+	};
+	const result = await f.run(`
+		try { await browser.wait({ gone: 'a' }); } catch (error) { return [error.code, error.message]; }
+	`);
+	expect(returned(result)).toEqual(['Refused', 'Waited 10 s: the text is still there.']);
+});

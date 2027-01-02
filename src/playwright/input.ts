@@ -3,7 +3,7 @@ import type { CDPSession } from 'playwright-core';
 import { inputOwner as cdpInputOwner } from '../cdp/input.ts';
 import type { CursorStep, Send } from '../cdp/input.ts';
 import { decodeReply } from '../cdp/protocol.ts';
-import type { CursorPacing } from '../core/config.ts';
+import type { AgentOverlayPolicy, CursorPacing } from '../core/config.ts';
 import { io } from '../core/driver-support.ts';
 import type { JsonRecord, JsonValue } from '../core/format.ts';
 import type { Tab } from './tab.ts';
@@ -14,7 +14,12 @@ export function sessionSend(cdp: CDPSession): Send {
 	return async (method, params) => (await io(() => send(method, params))).andThen(decodeReply);
 }
 
-export function inputOwner(tab: Tab, pacing: CursorPacing, cursor: (step: CursorStep) => void) {
+export function inputOwner(
+	tab: Tab,
+	pacing: CursorPacing,
+	overlay: AgentOverlayPolicy,
+	cursor: (step: CursorStep) => void
+) {
 	return cdpInputOwner(
 		{
 			send: sessionSend(tab.cdp),
@@ -32,6 +37,7 @@ export function inputOwner(tab: Tab, pacing: CursorPacing, cursor: (step: Cursor
 			}
 		},
 		pacing,
+		overlay,
 		cursor
 	);
 }

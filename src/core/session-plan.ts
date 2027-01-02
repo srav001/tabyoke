@@ -6,7 +6,9 @@ import type {
 	CompletionPolicyInput,
 	CredentialPolicy,
 	DefaultScreenshot,
+	EdgeStyle,
 	NavigationPolicy,
+	PointerStyle,
 	RecoveryUrlPolicy,
 	SessionAccountingPolicy,
 	SourceConstantPolicy,
@@ -38,6 +40,8 @@ export interface SessionOptions {
 	readonly view?: ViewPolicy;
 	readonly profile?: ToolProfile;
 	readonly defaultScreenshot?: DefaultScreenshot;
+	readonly pointer?: PointerStyle;
+	readonly edge?: EdgeStyle;
 	readonly scripting?: 'Enabled' | 'Withheld';
 	readonly askUser?: 'Enabled' | 'Disabled';
 	readonly accounting?: SessionAccountingPolicy;

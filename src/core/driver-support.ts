@@ -12,7 +12,7 @@ import type {
 	WriteAuthorizationCheck,
 	WriteTarget
 } from './driver.ts';
-import { pageChangedError, refusedError, stoppedFrom, refusedFrom } from './errors.ts';
+import { driverFailure, pageChangedError, refusedError, stoppedFrom } from './errors.ts';
 import type { DriverError, PageChangedError, UnitProgress } from './errors.ts';
 import type { JsonValue } from './format.ts';
 import { isFiniteNumber, isRecord } from './guards.ts';
@@ -22,7 +22,7 @@ export const UNSUPPORTED = { _tag: 'Unsupported' } as const;
 export const NONE = { _tag: 'None' } as const;
 
 export function io<A>(work: () => Promise<A>) {
-	return Result.tryPromise({ try: work, catch: refusedFrom });
+	return Result.tryPromise({ try: work, catch: driverFailure });
 }
 
 export function feed<A>(label: string) {

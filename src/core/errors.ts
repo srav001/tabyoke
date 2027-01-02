@@ -1,5 +1,6 @@
 import { Result, TaggedError } from 'better-result';
 
+import { MAX_WAIT_MS, NAVIGATION_RESPONSE_TIMEOUT_MS } from './constants.ts';
 import { hasMessage } from './guards.ts';
 
 export type AbortPhase = 'Acquire' | 'Queue' | 'Connect' | 'Read' | 'Write' | 'Settle' | 'Script' | 'Rpc' | 'Shutdown';
@@ -89,6 +90,18 @@ export type CallError = MoveError | CommandFailedError;
 export type AcquireError = DriverError | ConfigError | LaunchFailedError | ConnectionFailedError;
 
 export const PAGE_CHANGED_MESSAGE = 'The page changed; observe it again.';
+export const WAIT_TIMEOUT_MESSAGES = {
+	Shown: `Waited ${MAX_WAIT_MS / 1_000} s: the text did not show.`,
+	Gone: `Waited ${MAX_WAIT_MS / 1_000} s: the text is still there.`
+} as const;
+export const STOPPED_LOAD_NOTICE = `A page load got no response in ${NAVIGATION_RESPONSE_TIMEOUT_MS / 1_000} s and was stopped.`;
+// EDGE_CASE: Chromium and Playwright report a replaced document or detached frame only in these messages.
+const DOCUMENT_GONE =
+	/Cannot find (context with specified|object with) id|uniqueContextId not found|Inspected target navigated or closed|Execution context was destroyed|Frame was detached/;
+
+export function isDocumentReplaced(error: CommandCause): boolean {
+	return error._tag === 'PageChanged' || (error._tag === 'Refused' && error.reason === 'DocumentReplaced');
+}
 
 export function formatUnknownError(cause: unknown): string {
 	try {
@@ -138,8 +151,21 @@ export class InvalidArgumentsError extends TaggedError('InvalidArguments')<{
 
 export class RefusedError extends TaggedError('Refused')<{
 	readonly message: string;
+	readonly reason: 'Other' | 'DocumentReplaced';
 	readonly cause?: unknown;
-}> {}
+}> {
+	constructor({
+		message,
+		reason = 'Other',
+		cause
+	}: {
+		readonly message: string;
+		readonly reason?: 'Other' | 'DocumentReplaced';
+		readonly cause?: unknown;
+	}) {
+		super({ message, reason, cause });
+	}
+}
 
 export class PageChangedError extends TaggedError('PageChanged')<{
 	readonly message: string;
@@ -215,6 +241,13 @@ export function refusedError(message: string, cause?: unknown): RefusedError {
 
 export function refusedFrom(cause: unknown): RefusedError {
 	return refusedError(formatUnknownError(cause), cause);
+}
+
+export function driverFailure(cause: unknown): RefusedError {
+	const message = formatUnknownError(cause);
+	return DOCUMENT_GONE.test(message)
+		? new RefusedError({ message: PAGE_CHANGED_MESSAGE, reason: 'DocumentReplaced', cause })
+		: refusedError(message, cause);
 }
 
 export function hostDefect(cause: unknown): HostDefectError {
@@ -475,7 +508,11 @@ function copyError(error: BrowserError, rebuild: Rebuild): BrowserError {
 		case 'InvalidArguments':
 			return new InvalidArgumentsError({ message: project(error.message), of: error.of });
 		case 'Refused':
-			return refusedError(project(error.message), rebuild.cause(error.cause));
+			return new RefusedError({
+				message: project(error.message),
+				reason: error.reason,
+				cause: rebuild.cause(error.cause)
+			});
 		case 'PageChanged':
 			return new PageChangedError({ message: project(error.message) });
 		case 'PageCrashed':

@@ -209,6 +209,8 @@ test('config-policy-normalization-and-derived-fields', () => {
 			configPath: 'config.json',
 			connection: attach,
 			defaultScreenshot: 'Auto',
+			pointer: 'Off',
+			edge: 'Off',
 			maxSteps: 320,
 			uploads: { _tag: 'Roots', roots: ['/a'], staging: { _tag: 'Private' } },
 			downloads: { _tag: 'SessionTemp' }
@@ -570,6 +572,41 @@ test('the config file sets the step budget, and an SDK accounting option overrid
 		});
 		const scoped = { _tag: 'Scoped', maxSteps: 7 } as const;
 		expect(normalizePolicy({ ...requested, configInput, accounting: scoped }).unwrap().accounting).toEqual(scoped);
+	}));
+
+test('pointer and edge are Off by default, and each value comes from the config file or an SDK option', () =>
+	withSandbox(async (dir) => {
+		const path = join(dir, 'config.json');
+		async function load(overlay: Record<string, JsonValue>) {
+			const file = { version: 1, connection: { _tag: 'Attach', endpoint: attach.endpoint }, ...overlay };
+			await writeFile(path, JSON.stringify(file), { mode: 0o600 });
+			return loadConfig({ path });
+		}
+		const off = { pointer: 'Off', edge: 'Off' } as const;
+		expect((await load({})).unwrap()).toMatchObject(off);
+		expect(normalizePolicy(requested).unwrap()).toMatchObject(off);
+		for (const pointer of ['Off', 'Animated'] as const) {
+			for (const edge of ['Off', 'Thin', 'Bold'] as const) {
+				const config = (await load({ pointer, edge })).unwrap();
+				expect(config).toMatchObject({ pointer, edge });
+				const configInput = { _tag: 'Loaded', config } as const;
+				expect(normalizePolicy({ ...requested, configInput }).unwrap()).toMatchObject({ pointer, edge });
+				expect(normalizePolicy({ ...requested, pointer, edge }).unwrap()).toMatchObject({ pointer, edge });
+				expect(normalizePolicy({ ...requested, configInput, ...off }).unwrap()).toMatchObject(off);
+			}
+		}
+		for (const invalid of ['On', 'animated', true, null]) {
+			expect(await load({ pointer: invalid })).toMatchObject({
+				error: { _tag: 'ConfigError', message: expect.stringContaining('Invalid pointer.'), path }
+			});
+			expect(await load({ edge: invalid })).toMatchObject({
+				error: { _tag: 'ConfigError', message: expect.stringContaining('Invalid edge.'), path }
+			});
+		}
+		// SAFETY: An untyped caller's value.
+		const untyped = 'Glow' as 'Off';
+		expect(normalizePolicy({ ...requested, pointer: untyped }).isErr()).toBe(true);
+		expect(normalizePolicy({ ...requested, edge: untyped }).isErr()).toBe(true);
 	}));
 
 test('upload staging is decoded once at the config file and option boundaries', () =>

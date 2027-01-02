@@ -771,6 +771,86 @@
 		"fixture": "bug17-child-frame-canvas-ax"
 	},
 	{
+		"id": "condition-wait-text-appears",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "condition-wait-text-appears"
+	},
+	{
+		"id": "condition-wait-loading-gone",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "condition-wait-loading-gone"
+	},
+	{
+		"id": "condition-wait-already-present",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "condition-wait-already-present"
+	},
+	{
+		"id": "condition-wait-hidden-gone",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "condition-wait-hidden-gone"
+	},
+	{
+		"id": "condition-wait-spans-redirect",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "condition-wait-spans-redirect"
+	},
+	{
+		"id": "condition-wait-script-pushback",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "condition-wait-script-pushback"
+	},
+	{
+		"id": "condition-wait-dialog-act",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "condition-wait-dialog-act"
+	},
+	{
+		"id": "condition-wait-dialog-script",
+		"profile": "A",
+		"adapters": ["Playwright", "DirectCdp"],
+		"phases": [2, 3],
+		"expected": {
+			"kind": "Pass"
+		},
+		"fixture": "condition-wait-dialog-script"
+	},
+	{
 		"id": "bug7-pagemode-streamed-longpoll",
 		"profile": "C",
 		"adapters": ["ReferencePageMode"],

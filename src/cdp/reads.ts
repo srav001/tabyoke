@@ -2,7 +2,7 @@ import { Result } from 'better-result';
 
 import { createCleanupStack } from '../core/cleanup.ts';
 import type { CleanupStack } from '../core/cleanup.ts';
-import { AX_TIMEOUT_MS } from '../core/constants.ts';
+import { AX_TIMEOUT_MS, CONCEAL_WAIT_MS } from '../core/constants.ts';
 import type { SavedSiteStatePayload, SiteCookie } from '../core/control.ts';
 import { NONE, UNSUPPORTED, prepared, uncertain } from '../core/driver-support.ts';
 import type {
@@ -22,7 +22,7 @@ import type { PageFunctionResult } from '../core/page-functions.ts';
 import { decodeRendererReply } from '../core/renderer-reply.ts';
 import { encodeDomQuietAfter, normalizeDomQuietWire } from '../core/settle.ts';
 import type { StateCell, WaitCancel } from '../core/signal.ts';
-import { asSignal, checkCancel, signalOf, unlessCancelled } from '../core/signal.ts';
+import { asSignal, awaitBounded, checkCancel, signalOf, unlessCancelled } from '../core/signal.ts';
 import { changesDocument, pageCall, RENDERER_HELPERS_SOURCE } from '../generated/injected-sources.ts';
 import type {
 	AxFallbackResult,
@@ -31,6 +31,7 @@ import type {
 	NormalizedAxNode
 } from '../shared/browser-semantics.ts';
 import { createReadGate, extractAxItems, rankAxFrames, shouldSkipAxFallback } from '../shared/browser-semantics.ts';
+import type { InputOwner } from './input.ts';
 import type { FrameTree } from './protocol.ts';
 import type { createTabState } from './tab-state.ts';
 
@@ -67,6 +68,7 @@ export interface ReadPort {
 	cookies(): Promise<Result<readonly SiteCookie[], DriverError>>;
 	hover(point: Point, cancel: WaitCancel): Promise<Result<string, DriverError>>;
 	capture(clip: Parameters<DocumentDriver['image']>[0], wanted: WaitCancel): Promise<Result<Uint8Array, DriverError>>;
+	readonly concealment: InputOwner['concealment'];
 }
 
 type QuietWait =
@@ -138,6 +140,25 @@ export function documentReads(
 			return Result.err(pageChangedError());
 		}
 		return result;
+	}
+
+	async function screenshot(clip: Parameters<ReadPort['capture']>[0], wanted: WaitCancel, cancel: WaitCancel) {
+		const { concealment } = port;
+		if (concealment._tag === 'Unsupported') {
+			return port.capture(clip, wanted);
+		}
+		const held = concealment.operations.conceal();
+		try {
+			// EDGE_CASE: A dialog or a pending navigation holds the Conceal reply, so the capture waits only briefly.
+			const concealed = await unlessCancelled(
+				cancel,
+				'Read',
+				awaitBounded(held.painted, CONCEAL_WAIT_MS).then(() => Result.ok())
+			);
+			return await concealed.andThenAsync(() => port.capture(clip, wanted));
+		} finally {
+			held.reveal();
+		}
 	}
 
 	function instrumentedRead<A>(
@@ -359,7 +380,6 @@ export function documentReads(
 		subscribePublication: (listener) => subscribe(tab.publication, listener),
 		activityNow: () => tab.activity.get(),
 		subscribeActivity: (listener) => subscribe(tab.activity, listener),
-		stopNavigation: port.stopNavigation,
 		evaluate,
 		startQuiet,
 		readSiteState,
@@ -375,8 +395,8 @@ export function documentReads(
 				const { width, height } = tab.publication.get().viewport;
 				return port.hover({ x: x * width, y: y * height }, scoped);
 			}),
-		image: (clip, cancel) => read(cancel, () => port.capture(clip, NONE))
+		image: (clip, cancel) => read(cancel, (scoped) => screenshot(clip, NONE, scoped))
 	} satisfies Partial<DocumentDriver>;
 
-	return { ready, read, members };
+	return { ready, read, screenshot, members };
 }

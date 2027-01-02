@@ -1,7 +1,7 @@
 import { setImmediate } from 'node:timers/promises';
 
 import { Result } from 'better-result';
-import { expect, test, vi } from 'vite-plus/test';
+import { expect, onTestFinished, test, vi } from 'vite-plus/test';
 
 import { createCleanupStack } from '../../src/core/cleanup.ts';
 import type { PreparedFormField, ScriptCommandRunner } from '../../src/core/commands.ts';
@@ -16,7 +16,7 @@ import {
 } from '../../src/core/commands.ts';
 import type { PrepareEvidenceInput, ResolvedSessionPolicy } from '../../src/core/config.ts';
 import { BROWSER_TOOL_IDS, WRITE_LONG_DEADLINE_MS } from '../../src/core/constants.ts';
-import type { AppTargetState, CommandJobRuntime, JobRuntime } from '../../src/core/control.ts';
+import type { AppTargetState, CommandJobRuntime, JobRuntime, PromptLookup } from '../../src/core/control.ts';
 import { createWriteGate } from '../../src/core/control.ts';
 import type {
 	DispatchPermit,
@@ -47,7 +47,9 @@ import {
 	PageCrashedError,
 	RefusedError,
 	stoppedError,
-	pageChangedError
+	pageChangedError,
+	refusedError,
+	WAIT_TIMEOUT_MESSAGES
 } from '../../src/core/errors.ts';
 import type { BrowserText } from '../../src/core/format.ts';
 import type { PageFunctionResult } from '../../src/core/page-functions.ts';
@@ -55,7 +57,7 @@ import type { AdaptiveObservation, FactsSample, PageController } from '../../src
 import { createPageDiagnostics } from '../../src/core/page.ts';
 import { createJournalPublisher, createPrivacyVault } from '../../src/core/privacy.ts';
 import { SCRIPT_OPS } from '../../src/core/script-runner.ts';
-import type { DocumentIdentity, JobClaim, JobExecution } from '../../src/core/session-machine.ts';
+import type { DocumentIdentity, JobClaim, JobExecution, PromptId } from '../../src/core/session-machine.ts';
 import {
 	initialSession,
 	INTERRUPTED_FORM_OUTPUT,
@@ -555,6 +557,7 @@ function fixture(
 		abort,
 		displacement,
 		captures,
+		journal,
 		settles,
 		waits,
 		writes,
@@ -580,7 +583,7 @@ function click(ref: string) {
 }
 
 const acceptedDialog = step({ _tag: 'ActDialog', decision: { _tag: 'Accept', input: { _tag: 'Default' } } }, 'dialog');
-const wait = step({ _tag: 'ActWait', milliseconds: 50 }, 'wait');
+const wait = step({ _tag: 'ActWait', until: { _tag: 'Time', milliseconds: 50 } }, 'wait');
 
 test('the real ledger counts semantic actions and caps snapshots at 29', async function () {
 	const captures = vi.fn(async function capture(request: Parameters<PageController['capture']>[0]) {
@@ -1163,6 +1166,15 @@ test('batch-report-fallback-keeps-confirmed-actions-and-skips-later-steps', asyn
 	expect(crash.captures).toHaveLength(0);
 });
 
+function timedReply(elapsed: number): string {
+	return `Waited ${elapsed} ms. Actions auto-settle; timed waits only pace polling. If still loading, use "gone" or "text".`;
+}
+
+function freezeClock(): void {
+	const now = vi.spyOn(performance, 'now').mockReturnValue(0);
+	onTestFinished(() => now.mockRestore());
+}
+
 function resultText(value: Awaited<ReturnType<ReturnType<typeof fixture>['run']>>): BrowserText {
 	const reply = value.unwrap();
 	switch (reply._tag) {
@@ -1174,6 +1186,182 @@ function resultText(value: Awaited<ReturnType<ReturnType<typeof fixture>['run']>
 			return reply.reply;
 	}
 }
+
+test('wait steps reply with what they waited for, and settle only after a condition that had to be waited for', async () => {
+	let clock = 0;
+	const now = vi.spyOn(performance, 'now').mockImplementation(() => clock);
+	onTestFinished(() => now.mockRestore());
+	// EDGE_CASE: A timed wait returns on the first page change, before the requested time.
+	const waitForChange = vi.fn(async () => {
+		clock += 37;
+		return Result.ok();
+	});
+	const results = {
+		met: { _tag: 'Met', waitedMs: 1_240 },
+		already: { _tag: 'Already', waitedMs: 0 },
+		dialog: { _tag: 'Dialog' }
+	} as const;
+	const cases = [
+		{
+			until: { _tag: 'Time', milliseconds: 50 },
+			output: timedReply(37),
+			settles: [],
+			details: { until: 'Time', milliseconds: 50 }
+		},
+		{
+			until: { _tag: 'Shown', text: 'Hidden needle' },
+			result: results.met,
+			output: 'Text showed after 1.2 s.',
+			settles: [3000],
+			details: { until: 'Shown', waitedMs: 1_240 }
+		},
+		{
+			until: { _tag: 'Gone', text: 'Hidden needle' },
+			result: results.already,
+			output: 'Text was gone after 0.0 s.',
+			settles: [],
+			details: { until: 'Gone', waitedMs: 0 }
+		},
+		{
+			until: { _tag: 'Shown', text: 'Hidden needle' },
+			result: results.dialog,
+			output: 'A dialog opened; stopped waiting.',
+			settles: [],
+			details: { until: 'Shown' }
+		}
+	] as const;
+	for (const row of cases) {
+		const actionPolicy = vi.fn(async () => Result.ok(NAVIGATION_SETTLE_POLICY));
+		const waitForText = vi.fn(async () => Result.ok('result' in row ? row.result : results.already));
+		const f = fixture({ page: { waitForChange, waitForText, actionPolicy } });
+		const reply = await f.run(act(step({ _tag: 'ActWait', until: row.until }, 'wait')));
+		expect(resultText(reply).output.split('\n')[0]).toBe(row.output);
+		expect(f.settles).toEqual(row.settles);
+		const recorded = f.journal.recent().flatMap((event) => (event.type === 'wait' ? [event.details] : []));
+		expect(recorded).toEqual([{ actionCount: 1, ...row.details }]);
+		expect(JSON.stringify(f.journal.recent())).not.toContain('needle');
+		expect(actionPolicy).toHaveBeenCalledTimes(row.until._tag === 'Time' ? 0 : 1);
+		expect(waitForText).toHaveBeenCalledTimes(row.until._tag === 'Time' ? 0 : 1);
+	}
+	expect(waitForChange).toHaveBeenCalledOnce();
+});
+
+test.each(['inline, answered during the wait', 'inline, answered after the wait', 'by a later call'] as const)(
+	'a wait that a dialog ended settles once, after the answer: %s',
+	async (answer) => {
+		const settle = vi.fn(async () => Result.ok());
+		const answered = vi.fn();
+		const { session, open, authority } = sessionFixture({
+			commands: 'Real',
+			page: {
+				settle,
+				async capture() {
+					return Result.ok({ ...sample, document: fixtureDocument() });
+				},
+				async waitForText() {
+					open(1, async () => {
+						answered();
+						return Result.ok({ _tag: 'Consumed' });
+					});
+					if (answer === 'inline, answered during the wait') {
+						await authority.cell.waitUntil(
+							(s) => s.pendingDispatches.size === 0 && s.work._tag !== 'Prompted'
+						);
+					}
+					return Result.ok({ _tag: 'Dialog' });
+				}
+			}
+		});
+		const waiting = { action: 'wait', text: 'Saved' } as const;
+		const accept = { action: 'dialog', decision: 'accept' } as const;
+		const act = (steps: readonly RawActInput[]) =>
+			session.dispatch(BROWSER_TOOL_IDS.act, { steps, screenshot: 'none' });
+		if (answer === 'by a later call') {
+			expect((await act([waiting])).unwrap()).toMatchObject({ _tag: 'Prompt' });
+			expect(settle).not.toHaveBeenCalled();
+			expect((await act([accept])).isOk()).toBe(true);
+		} else {
+			const reply = (await act([waiting, accept])).unwrap();
+			expect(JSON.stringify(reply)).toContain('[0] wait: A dialog opened; stopped waiting.');
+		}
+		expect(answered).toHaveBeenCalledOnce();
+		expect(settle).toHaveBeenCalledOnce();
+		await session.close();
+	}
+);
+
+test('a condition wait that times out halts the batch, and alone is a refusal', async () => {
+	const clicked = vi.fn();
+	const page = {
+		async waitForText() {
+			return Result.err(refusedError(WAIT_TIMEOUT_MESSAGES.Shown));
+		},
+		async checkedClickRef() {
+			clicked();
+			return Result.ok(gesture);
+		}
+	};
+	const shown = step({ _tag: 'ActWait', until: { _tag: 'Shown', text: 'never' } }, 'wait');
+	const batch = await fixture({ page }).run(act(shown, click('r1e1')));
+	expect(resultText(batch).output).toBe(
+		'[0] wait: FAILED Waited 10 s: the text did not show.\nStopped at index 0; the later actions did not run.'
+	);
+	expect(clicked).not.toHaveBeenCalled();
+	const solo = await fixture({ page }).run(act(shown));
+	expect(solo).toMatchObject({ error: { _tag: 'Refused', message: 'Waited 10 s: the text did not show.' } });
+});
+
+test('an act reply says once that a load with no response was stopped', async () => {
+	const notice = 'A page load got no response in 30 s and was stopped.';
+	let loads = 0;
+	let stops = 1;
+	const page = {
+		stoppedLoads: () => loads,
+		async waitForChange() {
+			loads += stops;
+			return ok();
+		}
+	};
+	const f = fixture({ page });
+	const solo = resultText(await f.run(act(wait))).output;
+	const batch = resultText(await f.run(act(wait, wait))).output;
+	for (const output of [solo, batch]) {
+		expect(output.split(notice)).toHaveLength(2);
+	}
+	expect(batch).toContain('[1] wait: ');
+	expect(batch.indexOf(notice)).toBeGreaterThan(batch.indexOf('[1] wait: '));
+	stops = 0;
+	expect(resultText(await f.run(act(wait))).output).not.toContain(notice);
+});
+
+test('a dialog answer that opens another prompt replies without a capture, with the notice of a stopped load', async () => {
+	let loads = 0;
+	let open: PromptLookup = { _tag: 'None' };
+	const f = fixture({
+		page: { stoppedLoads: () => loads },
+		job: {
+			openPrompt: () => open,
+			async answer() {
+				loads += 1;
+				const prompt = {
+					// SAFETY: Synthetic prompt identity.
+					id: 1 as PromptId,
+					generation: document.generation,
+					kind: 'alert' as const,
+					message: 'Again',
+					defaultValue: '',
+					address: document.url
+				};
+				open = { _tag: 'Open', openingId: 2, prompt };
+				return Result.ok({ _tag: 'Opened', prompt });
+			}
+		}
+	});
+	expect(resultText(await f.run(act(acceptedDialog))).output).toBe(
+		'Another user prompt opened.\nA page load got no response in 30 s and was stopped.'
+	);
+	expect(f.captures).toEqual([]);
+});
 
 type EvalResult = PageFunctionResult<'findInPage' | 'pageDigest' | 'scrollTarget'>;
 
@@ -1432,6 +1620,50 @@ test('field-identity-and-single-history', async () => {
 	}
 	expect(result.reply.factInserts).toEqual([{ at: result.reply.output.indexOf(factText.output) + 7, sample: facts }]);
 	expect(report.job.writeGate.progress().completedSteps).toBe(1);
+});
+
+test('a step that ran without settling reports that its settle is owed', async () => {
+	const reported: string[] = [];
+	const f = fixture({
+		page: {
+			async waitForChange() {
+				return Result.ok();
+			},
+			async waitForText(until) {
+				return Result.ok(
+					until.text === 'dialog'
+						? { _tag: 'Dialog' }
+						: { _tag: until.text === 'here' ? 'Already' : 'Met', waitedMs: 0 }
+				);
+			}
+		},
+		script: {
+			async runScript({ shared, job }) {
+				const cancel = { _tag: 'Signal', signal: job.writeGate.signal } as const;
+				for (const command of [
+					{ _tag: 'ActWait', until: { _tag: 'Time', milliseconds: 1 } },
+					{ _tag: 'ActWait', until: { _tag: 'Shown', text: 'dialog' } },
+					{ _tag: 'ActWait', until: { _tag: 'Shown', text: 'here' } },
+					{ _tag: 'ActTabSwitch', index: 0 },
+					{ _tag: 'ActWait', until: { _tag: 'Shown', text: 'late' } }
+				] as const) {
+					const policy = (await shared.prepareStep(command, job, cancel)).unwrap();
+					const context = {
+						stepIndex: 0,
+						resolve: 'Strict',
+						nonFinal: 'No',
+						policy,
+						nextPrompt: 'StopOnPrompt'
+					} as const;
+					const outcome = (await shared.runStep(command, context, job, cancel)).unwrap();
+					reported.push(outcome._tag === 'Completed' ? outcome.settle : outcome._tag);
+				}
+				return Result.ok({ _tag: 'Reply', reply: { output: 'Script ok', factInserts: [] } });
+			}
+		}
+	});
+	expect(resultText(await f.run({ _tag: 'Script', code: 'return 1', screenshot: 'None' })).output).toBe('Script ok');
+	expect(reported).toEqual(['Owed', 'Owed', 'Owed', 'Owed', 'Done']);
 });
 
 test('canonical-script-shared-operations', async () => {
@@ -2290,6 +2522,7 @@ test.each([
 ] as const)(
 	'inline dialog failure records the confirmed prefix (%i decisions, %s click)',
 	async function (count, action) {
+		freezeClock();
 		const dispatched = vi.fn();
 		const waits = vi.fn(async function wait() {
 			return Result.ok();
@@ -2397,7 +2630,7 @@ test.each([
 		};
 		const failures = [...(action === 'Err' ? [secondary] : []), { step: 'release input' }];
 		const completedSuffix = ' Browser-use action completed.';
-		const labels = ['[0] wait:' + completedSuffix, ...(clickCompleted ? ['[1] click:' + completedSuffix] : [])];
+		const labels = ['[0] wait: ' + timedReply(0), ...(clickCompleted ? ['[1] click:' + completedSuffix] : [])];
 		for (let i = 0; i < count - 1; i += 1) {
 			labels.push('[' + (i + 2) + '] dialog:' + completedSuffix);
 		}
@@ -2443,6 +2676,7 @@ test.each([
 ] as const)(
 	'confirmed dialogs survive a %s click failure after a successful watcher',
 	async function (kind, causeTag, unitTag) {
+		freezeClock();
 		const waits = vi.fn(async () => Result.ok());
 		const cancel = new AbortController();
 		const { session, open, readTarget, authority } = sessionFixture({
@@ -2502,7 +2736,9 @@ test.each([
 							progress: {
 								completedSteps: 3,
 								partialOutput:
-									'[0] wait: Browser-use action completed.\n[2] dialog: Browser-use action completed.\n[3] dialog: Browser-use action completed.',
+									'[0] wait: ' +
+									timedReply(0) +
+									'\n[2] dialog: Browser-use action completed.\n[3] dialog: Browser-use action completed.',
 								currentUnit: {
 									_tag: unitTag,
 									stepIndex: 1
@@ -2805,6 +3041,7 @@ test('a view-only reveal has no physical effect unless its outcome is uncertain'
 });
 
 test('projects each batch line once into the partial output, joined as before', async function () {
+	freezeClock();
 	const f = fixture();
 	const projected = vi.spyOn(f.privacy, 'projectTextSafe');
 	const waits = [wait];
@@ -2812,7 +3049,7 @@ test('projects each batch line once into the partial output, joined as before', 
 		waits.push(wait);
 	}
 	const reply = await f.run(act(wait, ...waits));
-	const lines = Array.from({ length: 16 }, (_, index) => `[${index}] wait: Browser-use action completed.`);
+	const lines = Array.from({ length: 16 }, (_, index) => `[${index}] wait: ${timedReply(0)}`);
 	expect(resultText(reply).output).toContain(lines.join('\n'));
 	expect(f.job.writeGate.progress().partialOutput).toBe(lines.join('\n'));
 	const seen = projected.mock.calls.flatMap(([, text]) => (text.startsWith('[0] wait:') ? [text] : []));

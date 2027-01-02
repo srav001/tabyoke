@@ -5,14 +5,13 @@ import {
 	BROWSER_MAX_VIEWPORT_PIXELS,
 	BROWSER_TOOL_IDS,
 	MAX_READ_REGION_CHARS,
+	MAX_WAIT_MS,
 	MODEL_IMAGE_MAX_DIMENSION,
 	SCRIPT_WALL_MS
 } from './constants.ts';
 import { isString } from './guards.ts';
 import type { ScriptOp } from './script-runner.ts';
 import type { ReadCommand } from './tool-schema.ts';
-
-export const WAIT_REASON = 'page timers or still-visible loading';
 
 const COORDINATE_GUIDANCE =
 	'Coordinates are viewport pixels from top-left (never 0–1000); re-read positions after layout changes and never guess off-screen controls.';
@@ -68,11 +67,11 @@ function buildBatchNote(policy: Pick<PlanPolicy, 'scripting' | 'allowance'>): st
 		parts.push(`End a batch before acting on a new view${across}.`);
 	}
 	if (steps.has('ActWait')) {
-		const example = steps.has('ActClick')
-			? ' (e.g. `{ "steps": [{ "action": "click", "ref": "r1e5" }] }`, not `[click, wait]`)'
+		const examples = steps.has('ActClick')
+			? '\n    - Bad: `[{ "action": "click", "ref": "r1e5" }, { "action": "wait", "milliseconds": 500 }]`; `[{ "action": "click", "ref": "r1e5" }, { "action": "wait", "text": "Saved" }]`.\n    - Good: `[{ "action": "click", "ref": "r1e5" }]`, then read the reply; wait in a next call only if it still shows a loader.'
 			: '';
 		parts.push(
-			`Actions auto-settle—skip routine \`wait\`${example}; wait only for ${WAIT_REASON} (including \`Facts: loading\`).`
+			`Actions auto-settle: the reply shows the settled page. Never add a \`wait\` step to pace, check or "be safe". Wait only while a reply still shows a loader: \`{ "action": "wait", "gone": "Loading..." }\` with its exact text, or \`{ "action": "wait", "text": "…" }\` with text you know replaces it (a miss costs ${MAX_WAIT_MS / 1_000} s). \`milliseconds\` only paces polling.${examples}`
 		);
 	}
 	return parts.length === 0 ? '' : `\n  - ${parts.join(' ')}`;
@@ -158,6 +157,10 @@ const SCRIPT_TARGET_OPS: readonly ScriptOp[] = ['click', 'fill', 'hover', 'drag'
 const SCRIPT_EXAMPLE =
 	"\n  - e.g. `for (const item of items) await browser.click({ role: 'button', name: 'Add to cart', row: item }); return { added: items };`";
 
+const SCRIPT_WAIT_EXAMPLES =
+	"\n    - Bad: `await browser.click(ref); await browser.wait(500);`; `await browser.click(ref); await browser.wait({ text: 'Saved' });`." +
+	"\n    - Good: `await browser.click(ref); return (await browser.read()).text;`; `if ((await browser.read()).text.includes('Loading...')) await browser.wait({ gone: 'Loading...' });`.";
+
 export function buildScriptNote(policy: ScriptPolicy): string {
 	if (!scriptingAdvertised(policy)) {
 		return '';
@@ -180,8 +183,10 @@ export function buildScriptNote(policy: ScriptPolicy): string {
 	return (
 		`**\`${BROWSER_TOOL_IDS.script}\`**: async JS with real \`browser.*\` calls (up to ${BROWSER_MAX_SCRIPT_CALLS} calls, ${SCRIPT_WALL_MS / 1_000}s; never \`document\`/\`window\`); end before required snapshots or user handoffs.` +
 		(reads.length > 0 ? `\n  - Read (JSON, no JPEG): ${reads.join('; ')}.` : '') +
-		(actions.length > 0
-			? `\n  - Act (each settles before returning${allowed.has('wait') ? '; skip routine `browser.wait`' : ''}): ${actions.join(', ')}.`
+		(actions.length > 0 ? `\n  - Act (each settles before returning): ${actions.join(', ')}.` : '') +
+		(allowed.has('wait')
+			? `\n  - ${actions.length > 0 ? 'Actions settle before returning: never `browser.wait` after one to pace, check or "be safe". ' : ''}Wait only while the page still shows a loader: \`browser.wait({ gone: 'Loading...' })\` with its exact text, or \`browser.wait({ text })\` with text you know replaces it (a miss throws after ${MAX_WAIT_MS / 1_000} s). \`browser.wait(ms)\` only paces polling.` +
+				(allowed.has('click') && allowed.has('read') ? SCRIPT_WAIT_EXAMPLES : '')
 			: '') +
 		(targets
 			? `\n  - Targets: \`"rNeM"\` ref, live \`{ role?, name, row? }\` (\`name\`: full name in any case, or a RegExp; \`row\` = text in that row or card), or \`{ x, y }\`. Live targets search the whole page, controls first, then clickable text; each action scrolls its target (a fill: its first field) into view; refs expire when the page changes.`

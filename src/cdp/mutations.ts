@@ -3,7 +3,7 @@ import { Result } from 'better-result';
 import { createCleanupStack } from '../core/cleanup.ts';
 import type { CleanupStack } from '../core/cleanup.ts';
 import type { PreparedFormField } from '../core/commands.ts';
-import type { CursorPacing, ViewPolicy } from '../core/config.ts';
+import type { AgentOverlayPolicy, CursorPacing, ViewPolicy } from '../core/config.ts';
 import { CRASH_RECOVERY_TIMEOUT_MS } from '../core/constants.ts';
 import type { SavedSiteStatePayload } from '../core/control.ts';
 import {
@@ -186,6 +186,16 @@ export function documentWrites(
 ) {
 	const forms = formOwner(port, lease);
 
+	async function reachBound(element: Parameters<(typeof forms)['bound']>[0], stop: AbortSignal) {
+		const box = forms.bound(element);
+		if (box.isErr()) {
+			return Result.err(notApplied(box.error));
+		}
+		// EDGE_CASE: The page can navigate while the pointer glides to the box.
+		const ready = (await input.reachElement(box.value, stop)).andThen(() => port.ready());
+		return ready.isErr() ? Result.err(notApplied(ready.error)) : Result.ok(box.value);
+	}
+
 	function inputOperation<A>(
 		target: WriteTarget,
 		submit: (
@@ -265,25 +275,26 @@ export function documentWrites(
 					prepared(
 						target,
 						port.ready,
-						({ signal: stop }) => forms.fill(request.field, stop),
+						async ({ signal: stop }) =>
+							(await reachBound(request.field.element, stop)).andThenAsync(() =>
+								forms.fill(request.field, stop)
+							),
 						NO_CLEANUP,
 						request.field.check
 					)
 				);
 			case 'Files':
 				return Result.ok(
-					prepared(target, port.ready, async () => {
-						const bound = forms.bound(request.target);
-						if (bound.isErr()) {
-							return Result.err(notApplied(bound.error));
-						}
-						return assignFiles(
-							bound.value,
-							request.files,
-							'The retained file box cannot accept these files.',
-							'Connected'
-						);
-					})
+					prepared(target, port.ready, async ({ signal: stop }) =>
+						(await reachBound(request.target, stop)).andThenAsync((box) =>
+							assignFiles(
+								box,
+								request.files,
+								'The retained file box cannot accept these files.',
+								'Connected'
+							)
+						)
+					)
 				);
 			case 'Tab':
 				return page.tab(request.index).andThen(effect);
@@ -639,6 +650,7 @@ export function mutationOwners(
 	connection: CdpConnection,
 	tab: Tab,
 	pacing: CursorPacing,
+	overlay: AgentOverlayPolicy,
 	cursor: (step: CursorStep) => void,
 	uploadTransport: UploadTransport,
 	closing: WaitCancel,
@@ -653,6 +665,7 @@ export function mutationOwners(
 			drag: { _tag: 'Protocol' }
 		},
 		pacing,
+		overlay,
 		cursor
 	);
 	return {
@@ -752,6 +765,7 @@ export function documentMutations(
 
 	return {
 		...documentWrites(port, page, owners.input, capabilities, lease, scope),
+		agentOverlay: owners.input.agentOverlay,
 		choosers: owners.chooser.feature(lease.leaseId, generation, authority.current)
 	};
 }

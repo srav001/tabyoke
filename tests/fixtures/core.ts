@@ -44,6 +44,7 @@ export const documentDriver: DocumentDriver = {
 		permissionWrites: 'Denied',
 		storageWrites: 'Denied'
 	},
+	agentOverlay: { _tag: 'Unsupported' },
 	accessibility: { _tag: 'Unsupported' },
 	screencast: { _tag: 'Unsupported' },
 	choosers: { _tag: 'Unsupported' },
@@ -51,7 +52,7 @@ export const documentDriver: DocumentDriver = {
 	subscribePublication: unexpected,
 	activityNow: unexpected,
 	subscribeActivity: unexpected,
-	stopNavigation: async () => Result.ok(),
+	navigationStop: { _tag: 'Available', operations: { stop: async () => Result.ok() } },
 	subscribePrompts: unexpected,
 	evaluate: unexpected,
 	startQuiet: unexpected,
@@ -143,6 +144,8 @@ export function fixturePolicy(overrides: Partial<ResolvedSessionPolicy> = {}): R
 		profile: 'ChromeDirect',
 		defaultScreenshot: 'Auto',
 		scripting: 'Withheld',
+		pointer: 'Off',
+		edge: 'Off',
 		askUser: 'Enabled',
 		modeSwitch: 'Enabled',
 		accounting: { _tag: 'Shared', maxSteps: 320 },
@@ -180,6 +183,7 @@ export function fixturePage(overrides: Partial<PageController>): PageController 
 		verifyWriteTarget: unexpected,
 		retireLease: unexpected,
 		watchNavigation: () => () => {},
+		stoppedLoads: () => 0,
 		currentDriverPublication: unexpected,
 		currentOperationAllowance() {
 			return Result.ok({ _tag: 'Document', allowance: documentDriver.capabilities.operations });
@@ -188,6 +192,7 @@ export function fixturePage(overrides: Partial<PageController>): PageController 
 			return Result.ok();
 		},
 		waitForChange: unexpected,
+		waitForText: unexpected,
 		async actionPolicy() {
 			return Result.ok(NAVIGATION_SETTLE_POLICY);
 		},

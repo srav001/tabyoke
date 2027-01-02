@@ -41,11 +41,14 @@ import {
 	PAGE_DIALOG_TEXT_MAX,
 	MAX_UPLOAD_FILES,
 	MAX_URL_CHARS,
+	MAX_WAIT_MS,
 	PILOT_SITE_STATE_MAX,
 	SETTLE_NAVIGATION_BUDGET_MS,
 	WRITE_LONG_DEADLINE_MS,
 	PKG_NAME,
 	READ_GATE_ABORT_WAIT_MS,
+	OVERLAY_REMOVE_TIMEOUT_MS,
+	WAIT_POLL_MS,
 	WRITE_ORDINARY_DEADLINE_MS
 } from './constants.ts';
 import type { AppTargetState } from './control.ts';
@@ -96,7 +99,9 @@ import {
 	NONE_CLEANUP,
 	attachAcquisitionCleanup,
 	extractCleanupFailure,
+	isDocumentReplaced,
 	mergeCleanupErrors,
+	WAIT_TIMEOUT_MESSAGES,
 	CleanupFailedError,
 	PageHiddenError,
 	pageChangedError,
@@ -178,7 +183,7 @@ import {
 	invokeObserver
 } from './signal.ts';
 import type { StateCommit, WaitCancel } from './signal.ts';
-import type { ClipChoice, RegionTarget, ScreenshotClip, ScreenshotMode } from './tool-schema.ts';
+import type { ClipChoice, RegionTarget, ScreenshotClip, ScreenshotMode, WaitUntil } from './tool-schema.ts';
 
 export type PhysicalPrompt = Omit<DriverPrompt, 'prompt'> & { readonly prompt: Prompt };
 
@@ -338,6 +343,8 @@ const BROWSER_BRIDGE = ['downloads', 'tabs', 'diagnostics'] as const;
 const NO_DOCUMENT_STEPS: OperationAllowance['steps'] = new Set();
 
 export type PageController = ReturnType<typeof createPageController>;
+
+export type TextWait = { readonly _tag: 'Already' | 'Met'; readonly waitedMs: number } | { readonly _tag: 'Dialog' };
 
 export type DiagnosticPrefix = readonly { readonly source: DiagnosticSource; readonly through: number }[];
 
@@ -772,7 +779,9 @@ function createPageSlotOwner(deps: {
 		const current = slot.get();
 		if (usesLease(current, target)) {
 			// EDGE_CASE: Sent first, so the retiring lease's own commands are not held behind a pending navigation.
-			const stopped = target.lease.driver.stopNavigation();
+			const { navigationStop } = target.lease.driver;
+			const stopped =
+				navigationStop._tag === 'Available' ? navigationStop.operations.stop() : Promise.resolve(Result.ok());
 			const { child: live, key, acquire } = current.active;
 			if (key._tag === 'Native' && deps.getControl().phase._tag === 'Active') {
 				transitionAcquisition({ _tag: 'Cancel' });
@@ -3338,6 +3347,82 @@ type PageControllerDependencies = Omit<
 		readonly routes: ReturnType<typeof createRouteMemory>;
 	};
 
+// EDGE_CASE: A new document starts without an overlay, so each lease is painted again.
+function createOverlayOwner(
+	slot: Pick<ReturnType<typeof createPageSlotOwner>, 'current'>,
+	control: () => ControlSnapshot,
+	cleanupStack: CleanupStack
+) {
+	type Painted = {
+		readonly _tag: 'Shown' | 'Retry';
+		readonly lease: DocumentLease;
+		readonly operations: Extract<DocumentDriver['agentOverlay'], { readonly _tag: 'Available' }>['operations'];
+	};
+	let overlay: { readonly _tag: 'Bare' } | Painted = { _tag: 'Bare' };
+	let removed: Promise<unknown> = Promise.resolve();
+
+	function hide(): void {
+		if (overlay._tag === 'Bare') {
+			return;
+		}
+		removed = overlay.operations.show('Hidden');
+		overlay = { _tag: 'Bare' };
+	}
+
+	function show(lease: DocumentLease): void {
+		if (overlay._tag === 'Shown' && overlay.lease === lease) {
+			return;
+		}
+		if (overlay._tag !== 'Bare' && overlay.lease !== lease) {
+			const before = overlay.lease.grant;
+			const after = lease.grant;
+			// EDGE_CASE: A navigation drops the old document, so only another tab still holds its overlay.
+			if (before._tag !== 'Native' || after._tag !== 'Native' || before.contextId !== after.contextId) {
+				hide();
+			}
+		}
+		const { agentOverlay } = lease.driver;
+		if (agentOverlay._tag === 'Unsupported') {
+			return;
+		}
+		const { operations } = agentOverlay;
+		const shown: Painted = { _tag: 'Shown', lease, operations };
+		overlay = shown;
+		// EDGE_CASE: A dialog or a pending navigation holds this reply, so nothing waits for it.
+		void operations.show('Shown').then((painted) => {
+			// EDGE_CASE: A draw can reach the page although its reply does not, so a failed one is still removed.
+			if (overlay === shown && painted.isErr()) {
+				overlay = { ...shown, _tag: 'Retry' };
+			}
+		});
+	}
+
+	function refresh(): void {
+		const { phase, steering } = control();
+		// EDGE_CASE: A handoff keeps what is drawn until its destination is known.
+		if (phase._tag === 'Active' && steering === 'handoff') {
+			return;
+		}
+		if (phase._tag !== 'Active' || steering !== 'agent') {
+			hide();
+			return;
+		}
+		const live = slot.current();
+		if (live.isOk()) {
+			show(live.value.lease);
+		}
+	}
+
+	// EDGE_CASE: A page can outlive the session, so the close waits briefly for the removal.
+	cleanupStack.defer('remove agent overlay', async () => {
+		hide();
+		await awaitBounded(removed, OVERLAY_REMOVE_TIMEOUT_MS);
+		return Result.ok();
+	});
+
+	return { refresh };
+}
+
 export function createPageController(deps: PageControllerDependencies) {
 	const diagnostics = createPageDiagnostics(deps.textProjector, deps.journal);
 	const downloadStore = createPageDownloads(
@@ -3371,6 +3456,7 @@ export function createPageController(deps: PageControllerDependencies) {
 			SHARED
 		);
 	});
+	const overlay = createOverlayOwner(slot, deps.getControl, deps.cleanupStack);
 	const { stageUploads, discardUploads } = createUploadStager(deps.uploads, deps.cleanupStack, slot);
 
 	function surfaceAuthority(): SurfaceAuthority {
@@ -3429,6 +3515,7 @@ export function createPageController(deps: PageControllerDependencies) {
 				}
 				refs.refreshSurface();
 				router.refresh();
+				overlay.refresh();
 			}
 		}
 	}
@@ -3468,16 +3555,25 @@ export function createPageController(deps: PageControllerDependencies) {
 	// EDGE_CASE: A travel that failed while its load is still pending leaves it running, as page.goto does in the reference harness.
 	const travelLeft = feed<void>('page.travelLeft');
 
+	let stoppedLoads = 0;
+
 	// EDGE_CASE: A navigation with no response holds every command of its page, so a job stops it.
 	function watchNavigation(operation: AbortSignal): () => void {
 		if (operation.aborted) {
 			const current = slot.current();
 			if (current.isOk()) {
-				void current.value.lease.driver.stopNavigation();
+				const { navigationStop } = current.value.lease.driver;
+				if (navigationStop._tag === 'Available') {
+					void navigationStop.operations.stop();
+				}
 			}
 			return () => {};
 		}
-		type Followed = { readonly driver: DocumentDriver; readonly detach: () => void };
+		type Followed = {
+			readonly driver: DocumentDriver;
+			readonly stop: () => Promise<Result<void, DriverError>>;
+			readonly detach: () => void;
+		};
 		type Watch =
 			| { readonly _tag: 'Detached' }
 			| { readonly _tag: 'Released' }
@@ -3520,10 +3616,11 @@ export function createPageController(deps: PageControllerDependencies) {
 					}
 					leave(before);
 					state = { _tag: 'Detached' };
-					if (current.isOk()) {
+					if (current.isOk() && current.value.lease.driver.navigationStop._tag === 'Available') {
 						const { driver } = current.value.lease;
+						const { stop } = current.value.lease.driver.navigationStop.operations;
 						createSubscriptionOwner(function install(detach) {
-							state = { _tag: 'Idle', driver, detach };
+							state = { _tag: 'Idle', driver, stop, detach };
 							return driver.subscribeActivity((activity) =>
 								transition({ _tag: 'Phase', phase: activity.navigation })
 							);
@@ -3539,7 +3636,7 @@ export function createPageController(deps: PageControllerDependencies) {
 						}
 					} else if (before._tag === 'Armed' || before._tag === 'Left') {
 						clearTimeout(before.timer);
-						state = { _tag: 'Idle', driver: before.driver, detach: before.detach };
+						state = { _tag: 'Idle', driver: before.driver, stop: before.stop, detach: before.detach };
 					}
 					return;
 				case 'Left':
@@ -3548,13 +3645,20 @@ export function createPageController(deps: PageControllerDependencies) {
 						const timer = expireAfter(
 							before.since + 2 * NAVIGATION_RESPONSE_TIMEOUT_MS - performance.now()
 						);
-						state = { _tag: 'Left', driver: before.driver, detach: before.detach, timer };
+						state = {
+							_tag: 'Left',
+							driver: before.driver,
+							stop: before.stop,
+							detach: before.detach,
+							timer
+						};
 					}
 					return;
 				case 'Expired':
 					if (before._tag === 'Armed' || before._tag === 'Left') {
-						state = { _tag: 'Idle', driver: before.driver, detach: before.detach };
-						void before.driver.stopNavigation();
+						state = { _tag: 'Idle', driver: before.driver, stop: before.stop, detach: before.detach };
+						stoppedLoads += 1;
+						void before.stop();
 					}
 					return;
 				case 'Aborted':
@@ -3565,7 +3669,7 @@ export function createPageController(deps: PageControllerDependencies) {
 					unfollow();
 					leave(before);
 					if (event._tag === 'Aborted' && before._tag !== 'Detached') {
-						void before.driver.stopNavigation();
+						void before.stop();
 					}
 			}
 		}
@@ -3671,6 +3775,105 @@ export function createPageController(deps: PageControllerDependencies) {
 		return policy.isErr()
 			? policy
 			: settleFor({ _tag: 'Change' }, limitMs, policy.value, 'Action', cancel, attribution);
+	}
+
+	async function waitForText(
+		until: Extract<WaitUntil, { readonly _tag: 'Shown' | 'Gone' }>,
+		cancel: WaitCancel
+	): Promise<Result<TextWait, MoveError>> {
+		const started = performance.now();
+		const end = started + MAX_WAIT_MS;
+		const args: EvaluatorArgs<'findInPage'> = [{ query: until.text, scroll: false, measure: false }];
+		const dialog = new AbortController();
+		const woken = signalOf(cancel, dialog.signal);
+		function pause(ms: number): Promise<void> {
+			if (woken.aborted) {
+				return Promise.resolve();
+			}
+			const paused = Promise.withResolvers<void>();
+			const timer = setTimeout(wake, ms);
+			function wake() {
+				clearTimeout(timer);
+				woken.removeEventListener('abort', wake);
+				paused.resolve();
+			}
+			woken.addEventListener('abort', wake, { once: true });
+			return paused.promise;
+		}
+		async function readText(): Promise<Result<'Present' | 'Absent' | 'Incomplete', MoveError>> {
+			let current = slot.current();
+			if (current.isErr()) {
+				const remaining = end - performance.now();
+				if (remaining <= 0) {
+					return Result.ok('Incomplete');
+				}
+				const deadline = new AbortController();
+				const timer = setTimeout(() => deadline.abort(), remaining);
+				const ready = await slot.readDocument(asSignal(AbortSignal.any([woken, deadline.signal])));
+				clearTimeout(timer);
+				const live = checkCancel(cancel, 'Settle');
+				if (live.isErr()) {
+					return live;
+				}
+				if (ready.isErr()) {
+					return woken.aborted || deadline.signal.aborted ? Result.ok('Incomplete') : ready;
+				}
+				current = slot.current();
+				if (current.isErr()) {
+					return current;
+				}
+			}
+			// EDGE_CASE: Chromium holds the replies of a document whose navigation is pending, and aborting a held read stops the load.
+			if (current.value.lease.driver.activityNow().navigation === 'Provisional') {
+				return Result.ok('Incomplete');
+			}
+			return (
+				await slot
+					.publish(current.value)
+					.andThenAsync((target) => refs.evaluateRead(target, 'findInPage', args, cancel))
+			).map(({ count, truncated }) => (count > 0 ? 'Present' : truncated ? 'Incomplete' : 'Absent'));
+		}
+		const unsubscribe = deps.subscribeControl(({ prompt }) => {
+			if (prompt._tag !== 'None') {
+				dialog.abort();
+			}
+		});
+		let met: 'Already' | 'Met' = slot.current().isOk() ? 'Already' : 'Met';
+		try {
+			for (;;) {
+				const live = checkCancel(cancel, 'Settle');
+				if (live.isErr()) {
+					return live;
+				}
+				if (dialog.signal.aborted) {
+					return Result.ok({ _tag: 'Dialog' });
+				}
+				const found = await readText();
+				if (found.isErr() && !isDocumentReplaced(found.error)) {
+					return found;
+				}
+				// EDGE_CASE: A read held by a dialog answers after it closes.
+				if (dialog.signal.aborted) {
+					continue;
+				}
+				const probe = found.isOk() ? found.value : 'Incomplete';
+				if (probe === (until._tag === 'Shown' ? 'Present' : 'Absent')) {
+					return Result.ok({ _tag: met, waitedMs: performance.now() - started });
+				}
+				const remaining = end - performance.now();
+				if (remaining <= 0) {
+					const message =
+						probe === 'Incomplete'
+							? `Waited ${MAX_WAIT_MS / 1_000} s: ${until._tag === 'Shown' ? 'the text did not show' : 'could not confirm the text is gone'} (partial scan: page still loading or over the element limit).`
+							: WAIT_TIMEOUT_MESSAGES[until._tag];
+					return Result.err(refusedError(message));
+				}
+				await pause(Math.min(WAIT_POLL_MS, remaining));
+				met = 'Met';
+			}
+		} finally {
+			unsubscribe();
+		}
 	}
 
 	async function evaluate<K extends EvaluatorOp>(
@@ -4335,6 +4538,7 @@ export function createPageController(deps: PageControllerDependencies) {
 			refs.refreshSurface();
 			viewer.transition({ _tag: 'Refresh', eligible: chooserEligibility });
 			router.refresh();
+			overlay.refresh();
 		})
 	);
 
@@ -4361,9 +4565,11 @@ export function createPageController(deps: PageControllerDependencies) {
 		retireLease: slot.retireLease,
 		settle,
 		waitForChange,
+		waitForText,
 		actionPolicy,
 		settleSlot,
 		watchNavigation,
+		stoppedLoads: () => stoppedLoads,
 		evaluate,
 		navigate,
 		replaceTab,

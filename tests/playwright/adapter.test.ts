@@ -8,7 +8,7 @@ import { assert, beforeAll, describe, expect, it, onTestFinished, vi } from 'vit
 
 import { cutoffTimer } from '../../src/cdp/tab-state.ts';
 import { NAVIGATION_RESPONSE_TIMEOUT_MS } from '../../src/core/constants.ts';
-import { NONE } from '../../src/core/driver-support.ts';
+import { NONE, io } from '../../src/core/driver-support.ts';
 import type {
 	CursorEvent,
 	DriverAcquireContext,
@@ -301,6 +301,7 @@ describe('Playwright adapter', () => {
 		const selected = selectedOf(callerOwned);
 		const lease = (await selected.acquire(new AbortController().signal)).unwrap();
 		expect(lease.driver.capabilities.operations.steps.size).toBe(0);
+		expect(lease.driver.navigationStop).toEqual({ _tag: 'Unsupported' });
 		const refused = await lease.driver.evaluate('findRef', [{ name: { _tag: 'Text', text: 'Launch' } }, 1], {
 			_tag: 'Read',
 			cancel: NONE
@@ -2082,5 +2083,32 @@ describe('Playwright adapter', () => {
 		sync(100);
 		vi.advanceTimersByTime(500);
 		expect([vi.getTimerCount(), expiries]).toEqual([0, 1]);
+	});
+
+	it('reads every evaluation a replaced document or detached frame ends as a DocumentReplaced refusal', async () => {
+		const { context, page } = await callerPage();
+		const cdp = await context.newCDPSession(page);
+		const contexts: string[] = [];
+		cdp.on('Runtime.executionContextCreated', ({ context: created }) => contexts.push(created.uniqueId));
+		await cdp.send('Runtime.enable');
+		const evaluate = { expression: 'new Promise(() => {})', awaitPromise: true };
+		const pending = [
+			io(() => page.evaluate(evaluate.expression)),
+			io(() => cdp.send('Runtime.evaluate', evaluate))
+		];
+		const handle = await page.evaluateHandle('document.body');
+		const [replaced = unexpected()] = contexts;
+		await page.goto(url + '/next');
+		const stale = [
+			io(() => cdp.send('Runtime.evaluate', { ...evaluate, uniqueContextId: replaced })),
+			io(() => handle.evaluate((body) => body))
+		];
+		await page.evaluate("document.body.append(document.createElement('iframe'))");
+		const child = page.frames()[1] ?? unexpected();
+		const framed = io(() => child.evaluate(evaluate.expression));
+		await page.evaluate("document.querySelector('iframe').remove()");
+		for (const reply of await Promise.all([...pending, ...stale, framed])) {
+			expect(reply).toMatchObject({ error: { _tag: 'Refused', reason: 'DocumentReplaced' } });
+		}
 	});
 });

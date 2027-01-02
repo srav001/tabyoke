@@ -81,7 +81,7 @@ type AutoAttach = 'Enabling' | 'Settled';
 const REQUEST = { _tag: 'Request' } as const;
 
 function createDriverOwner(options: DirectCdpDriverOptions) {
-	const { connection, mode, view, cursorPacing: pacing } = options;
+	const { connection, mode, view, cursorPacing: pacing, overlay } = options;
 	const capabilities = capabilitiesOf(mode);
 	const stack = createCleanupStack({ _tag: 'StderrOnly' });
 	const overdue = new AbortController();
@@ -234,6 +234,7 @@ function createDriverOwner(options: DirectCdpDriverOptions) {
 				connection,
 				prepared,
 				pacing,
+				overlay,
 				(step) => tabs.presentCursor(record, step, () => readCursorIcon(prepared, step.point)),
 				capabilities.uploadTransport,
 				closing,

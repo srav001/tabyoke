@@ -44,8 +44,7 @@ import {
 	buildMcpInitInstructions,
 	buildScriptNote,
 	scriptActs,
-	scriptingAdvertised,
-	WAIT_REASON
+	scriptingAdvertised
 } from './instructions.ts';
 import type { ScriptOp } from './script-runner.ts';
 import type { PromptDecision } from './session-machine.ts';
@@ -110,12 +109,17 @@ export type ClipChoice = { readonly _tag: 'None' } | { readonly _tag: 'Clip'; re
 
 export type RegionTarget = { readonly _tag: 'Scope'; readonly scope: 'main' | 'dialog' | 'page' } | RefTarget;
 
+export type WaitUntil =
+	| { readonly _tag: 'Time'; readonly milliseconds: number }
+	| { readonly _tag: 'Shown'; readonly text: string }
+	| { readonly _tag: 'Gone'; readonly text: string };
+
 export type ActStep =
 	| { readonly _tag: 'ActNavigate'; readonly url: string }
 	| { readonly _tag: 'ActReload' }
 	| { readonly _tag: 'ActBack' }
 	| { readonly _tag: 'ActForward' }
-	| { readonly _tag: 'ActWait'; readonly milliseconds: number }
+	| { readonly _tag: 'ActWait'; readonly until: WaitUntil }
 	| {
 			readonly _tag: 'ActClick';
 			readonly target: SpatialTarget;
@@ -419,7 +423,19 @@ const clickCount: Field<1 | 2> = {
 };
 const submit = booleanField(false, 'submit must be a boolean.', 'fill: press Enter after last field');
 const url = basicText('url is required.', 'navigate: URL or path', 1, MAX_URL_CHARS);
-const milliseconds = numberField('milliseconds', `wait: 0–${MAX_WAIT_MS} ms; ${WAIT_REASON} only`);
+const waitNumber = numberField('milliseconds', `wait: 0–${MAX_WAIT_MS} ms; only to pace polling`);
+const milliseconds: Field<number> = {
+	schema: waitNumber.schema,
+	decode(raw) {
+		return waitNumber
+			.decode(raw)
+			.andThen((value) =>
+				value >= 0 && value <= MAX_WAIT_MS
+					? Result.ok(value)
+					: Result.err(`milliseconds must be between 0 and ${MAX_WAIT_MS}.`)
+			);
+	}
+};
 const edge = enumField('edge', ['top', 'bottom'], 'scroll: whole page to top or bottom');
 const deltaX = numberField('deltaX', 'scroll: horizontal px');
 const deltaY = numberField('deltaY', 'scroll: vertical px');
@@ -481,13 +497,22 @@ const askReason = textField(
 	'What the user should do on the page, for example: Sign in, then tell me when you are done.',
 	1
 );
-const query = textField(
-	MAX_FIND_QUERY_CHARS,
-	'query must contain 1 to 200 non-whitespace characters.',
-	'find: text to search',
-	1,
-	true
-);
+function searchTextField(key: string, description: string): Field<string> {
+	const message = `${key} must contain 1 to ${MAX_FIND_QUERY_CHARS} non-whitespace characters.`;
+	return textField(MAX_FIND_QUERY_CHARS, message, description, 1, true);
+}
+const query = searchTextField('query', 'find: text to search');
+const shownText = searchTextField('text', `wait (if loading): rendered text shows (≤${MAX_WAIT_MS / 1_000} s)`);
+const goneText = searchTextField('gone', `wait (if loading): rendered text gone (≤${MAX_WAIT_MS / 1_000} s)`);
+export const WAIT_FORM_ERROR = 'wait takes exactly one of text, gone or milliseconds.';
+const WAIT_FORMS = [
+	['text', (raw: Body[string]) => shownText.decode(raw).map((text): WaitUntil => ({ _tag: 'Shown', text }))],
+	['gone', (raw: Body[string]) => goneText.decode(raw).map((text): WaitUntil => ({ _tag: 'Gone', text }))],
+	[
+		'milliseconds',
+		(raw: Body[string]) => milliseconds.decode(raw).map((ms): WaitUntil => ({ _tag: 'Time', milliseconds: ms }))
+	]
+] as const;
 const scroll = booleanField(true, 'scroll must be a boolean.', 'find: scroll a match into view (default true)');
 const scope = enumField(
 	'scope',
@@ -834,13 +859,11 @@ export const scriptActions: RowDecoders<ScriptActionByOp> = {
 		return url.decode(input.url).map((url) => ({ _tag: 'ActNavigate', url }));
 	},
 	wait(input) {
-		return milliseconds
-			.decode(input.milliseconds)
-			.andThen((value) =>
-				value >= 0 && value <= MAX_WAIT_MS
-					? Result.ok({ _tag: 'ActWait', milliseconds: value } as const)
-					: Result.err(`milliseconds must be between 0 and ${MAX_WAIT_MS}.`)
-			);
+		const given = WAIT_FORMS.filter(([key]) => input[key] !== undefined);
+		const [form] = given;
+		return given.length === 1 && form
+			? form[1](input[form[0]]).map((until) => ({ _tag: 'ActWait', until }) as const)
+			: Result.err(WAIT_FORM_ERROR);
 	},
 	keypress(input) {
 		return key.decode(input.key).map((key) => ({ _tag: 'ActKeypress', key }));
@@ -905,7 +928,13 @@ const ACT_ROWS: readonly ActRow[] = [
 	act('reload', 'ActReload', {}, ['reload'], () => Result.ok({ _tag: 'ActReload' })),
 	act('back', 'ActBack', {}, ['back'], () => Result.ok({ _tag: 'ActBack' })),
 	act('forward', 'ActForward', {}, ['forward'], () => Result.ok({ _tag: 'ActForward' })),
-	act('wait', 'ActWait', { milliseconds: milliseconds.schema }, ['wait'], scriptActions.wait),
+	act(
+		'wait',
+		'ActWait',
+		{ gone: goneText.schema, text: shownText.schema, milliseconds: milliseconds.schema },
+		['wait'],
+		scriptActions.wait
+	),
 	act(
 		'click',
 		'ActClick',

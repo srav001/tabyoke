@@ -383,6 +383,7 @@ export type PhysicalReply<R extends PhysicalRequest> = R extends { readonly _tag
 
 export interface DocumentDriver {
 	readonly availability: 'Available' | 'AppUnavailable';
+	readonly agentOverlay: Feature<{ show(visibility: 'Shown' | 'Hidden'): Promise<Result<void, DriverError>> }>;
 	readonly sourceRevision: number;
 	readonly capabilities: DriverCapabilities;
 	readonly accessibility: Feature<{
@@ -397,7 +398,7 @@ export interface DocumentDriver {
 	subscribePublication(listener: (publication: DriverPublication) => void): () => void;
 	activityNow(): Activity;
 	subscribeActivity(listener: (activity: Activity) => void): () => void;
-	stopNavigation(): Promise<Result<void, DriverError>>;
+	readonly navigationStop: Feature<{ readonly stop: () => Promise<Result<void, DriverError>> }>;
 	subscribePrompts(listener: (prompt: DriverPrompt) => void): () => void;
 	evaluate<K extends EvaluatorOp>(
 		op: K,

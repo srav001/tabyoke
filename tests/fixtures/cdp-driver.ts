@@ -37,6 +37,7 @@ export function driverOptions(
 		sourceRevision: () => 0,
 		steering: () => 'agent',
 		cursorPacing: 'None',
+		overlay: { pointer: 'Off', edge: 'Off' },
 		cleanupStack: createCleanupStack({ _tag: 'StderrOnly' }),
 		attached: () => {},
 		...extra

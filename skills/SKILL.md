@@ -70,6 +70,8 @@ Top-level keys (any other key is refused):
 - `version`: `1` (required).
 - `connection`: the browser connection (Launch, Attach, or ConsentAttach; required).
 - `defaultScreenshot`: `"None"` (default) or `"Auto"`.
+- `pointer`: opt-in `"Animated"` draws an agent pointer in the page (default `"Off"`).
+- `edge`: opt-in `"Thin"` or `"Bold"` glows on the page edges while the agent drives (default `"Off"`).
 - `maxSteps`: browser steps one session may take before it refuses more (default `320`). A long-lived MCP server
   shares one budget across every conversation it serves, so raise it for long sessions.
 - `allowedUploadDirs`: opt-in list of folders uploads may read from. Empty means uploads are denied.
@@ -248,12 +250,17 @@ Use only supplied browser tools. Coordinates are viewport pixels from top-left (
 **Minimize turns:** Batch all steps for the current screen in one call (fill all fields, then click submit). For multi-screen flows, checklists, or item/row loops, write one `browser_script` instead of sequential `browser_act` turns—navigate and call `browser.observe()` inside it to see each new screen and keep going (up to 128 calls).
 
 - **`browser_act`**: runs 1–16 steps sequentially (halts on failure or unhandled dialog), settles, and returns `Page state:`, `Outline:`, `Facts:`, `Refs:`, and visible `Text:`. Stay text-first: pass `screenshot: "always"` or call `browser_read` `{ "mode": "observe" }` only when visual layout, charts, images, or visual-only content require seeing the screen.
-  - End a batch before acting on a new view (use `browser_script` across views). Actions auto-settle—skip routine `wait` (e.g. `{ "steps": [{ "action": "click", "ref": "r1e5" }] }`, not `[click, wait]`); wait only for page timers or still-visible loading (including `Facts: loading`).
+  - End a batch before acting on a new view (use `browser_script` across views). Actions auto-settle: the reply shows the settled page. Never add a `wait` step to pace, check or "be safe". Wait only while a reply still shows a loader: `{ "action": "wait", "gone": "Loading..." }` with its exact text, or `{ "action": "wait", "text": "…" }` with text you know replaces it (a miss costs 10 s). `milliseconds` only paces polling.
+    - Bad: `[{ "action": "click", "ref": "r1e5" }, { "action": "wait", "milliseconds": 500 }]`; `[{ "action": "click", "ref": "r1e5" }, { "action": "wait", "text": "Saved" }]`.
+    - Good: `[{ "action": "click", "ref": "r1e5" }]`, then read the reply; wait in a next call only if it still shows a loader.
   - **Dialogs:** Clear any open dialog with a leading `dialog` step (`{ "action": "dialog", "decision": "accept"|"dismiss", "promptText"?: "..." }`, optionally followed by further steps) or follow a step that opens an expected dialog with `dialog` in the same batch; other calls are refused while a dialog is open.
 - **`browser_read`**: only `observe` returns a JPEG; `find` returns snippets + `Refs:` (scrolls by default), `text` returns up to 6,144 characters (passwords masked), `diagnostics` reads & clears, `downloads` reads captured downloads (never workspace `read`).
 - **`browser_script`**: async JS with real `browser.*` calls (up to 128 calls, 60s; never `document`/`window`); end before required snapshots or user handoffs.
   - Read (JSON, no JPEG): `browser.observe()` → `{ url, title, scroll, facts, refs }`; `browser.read({ scope?, ref? })` → `{ text }`; `browser.find(query, { scroll? })`; `browser.downloads(id?)`; `browser.diagnostics(source?)`; `browser.tabs()`; `browser.clipboard()`.
-  - Act (each settles before returning; skip routine `browser.wait`): `browser.click(target)`, `browser.fill([{ target, text }], { submit? })`, `browser.keypress(key)`, `browser.scroll({ edge } | { deltaY, ref? })`, `browser.navigate(url)`, `browser.back/forward/reload/hover/drag/upload/tabSwitch`, `browser.dialog('accept'|'dismiss', promptText?)` (inline when `res.dialog` appears).
+  - Act (each settles before returning): `browser.click(target)`, `browser.fill([{ target, text }], { submit? })`, `browser.keypress(key)`, `browser.scroll({ edge } | { deltaY, ref? })`, `browser.navigate(url)`, `browser.back/forward/reload/hover/drag/upload/tabSwitch`, `browser.dialog('accept'|'dismiss', promptText?)` (inline when `res.dialog` appears).
+  - Actions settle before returning: never `browser.wait` after one to pace, check or "be safe". Wait only while the page still shows a loader: `browser.wait({ gone: 'Loading...' })` with its exact text, or `browser.wait({ text })` with text you know replaces it (a miss throws after 10 s). `browser.wait(ms)` only paces polling.
+    - Bad: `await browser.click(ref); await browser.wait(500);`; `await browser.click(ref); await browser.wait({ text: 'Saved' });`.
+    - Good: `await browser.click(ref); return (await browser.read()).text;`; `if ((await browser.read()).text.includes('Loading...')) await browser.wait({ gone: 'Loading...' });`.
   - Targets: `"rNeM"` ref, live `{ role?, name, row? }` (`name`: full name in any case, or a RegExp; `row` = text in that row or card), or `{ x, y }`. Live targets search the whole page, controls first, then clickable text; each action scrolls its target (a fill: its first field) into view; refs expire when the page changes.
   - `refs` is `[{ ref, role, name }]` for the visible screen; pass `.ref`, not the entry. `browser.log(...)` keeps breadcrumbs on error or abort; return short JSON.
   - e.g. `for (const item of items) await browser.click({ role: 'button', name: 'Add to cart', row: item }); return { added: items };`

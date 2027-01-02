@@ -20,7 +20,7 @@ function sorted(values) {
 }
 
 describe('Conformance gate scaffolding', () => {
-	test('manifest artifact and fixture definitions are the same 80 exact outcomes', () => {
+	test('manifest artifact and fixture definitions are the same 88 exact outcomes', () => {
 		expect(committed).toEqual(manifest);
 		expect(sorted(Object.keys(recorded.cases))).toEqual(sorted(ids(manifest.filter(({ id }) => id.includes('/')))));
 	});
@@ -31,7 +31,7 @@ describe('Conformance gate scaffolding', () => {
 		const p5 = phasePlan(manifest, 5, 'ReferencePageMode');
 		const pure = phasePlan(manifest, 1, 'Pure');
 		expect(pure).toHaveLength(3);
-		expect(p2).toHaveLength(66);
+		expect(p2).toHaveLength(74);
 		expect(ids(p2)).toEqual(ids(p3));
 		expect(p5).toHaveLength(14);
 		expect(sorted(ids([...p2, ...p5]))).toEqual(sorted(ids(manifest)));

@@ -265,7 +265,7 @@ test('partial scan validates the first line and the actual count grammar', async
 	for (const output of [
 		`Found 1 match for ${query}:`,
 		`Found 2 matches for ${query}:`,
-		`No matches for ${query} (partial scan: page exceeded element limit).`
+		`No matches for ${query} (partial scan: page still loading or over the element limit).`
 	]) {
 		await passes(id, good.with(2, done(output)));
 	}

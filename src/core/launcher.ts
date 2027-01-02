@@ -11,7 +11,6 @@ import { Result } from 'better-result';
 import { BROWSER_ROUTE, createCdpConnection } from '../cdp/connection.ts';
 import type { CdpConnection } from '../cdp/connection.ts';
 import { connectWebSocketTransport, createPipeTransport } from '../cdp/transport.ts';
-import type { CdpTransport } from '../cdp/transport.ts';
 import { createCleanupStack, hasUnconfirmedTermination, killProcessGroup, signalProcess } from './cleanup.ts';
 import type { CleanupStack, ProcessGroupTarget, ProcessKillOps } from './cleanup.ts';
 import {
@@ -25,6 +24,7 @@ import type {
 	AttachConnectionConfig,
 	ConnectionConfig,
 	ConsentAttachConnectionConfig,
+	AgentOverlayPolicy,
 	CursorPacing,
 	DisplayMode,
 	LaunchConnectionConfig,
@@ -39,7 +39,8 @@ import {
 	DEFAULT_LAUNCH_STARTUP_TIMEOUT_MS,
 	DEFAULT_VIEWPORT,
 	LAUNCH_STDERR_TAIL_MAX_BYTES,
-	PKG_NAME
+	PKG_NAME,
+	TEMP_KILL_POLL_MS
 } from './constants.ts';
 import type {
 	AcquiredBrowser,
@@ -106,6 +107,7 @@ export interface DirectCdpDriverOptions {
 	readonly sourceRevision: () => number;
 	readonly steering: DriverAcquireContext['steering'];
 	readonly cursorPacing: CursorPacing;
+	readonly overlay: AgentOverlayPolicy;
 	readonly cleanupStack: CleanupStack;
 	readonly attached: () => void;
 }
@@ -505,6 +507,7 @@ async function startDriver(
 					sourceRevision,
 					steering,
 					cursorPacing,
+					overlay: { pointer: policy.pointer, edge: policy.edge },
 					cleanupStack: stack,
 					attached
 				}),
@@ -522,39 +525,6 @@ async function startDriver(
 }
 
 type GracefulClose = { readonly _tag: 'NotStarted' } | { readonly _tag: 'Started'; readonly at: number };
-
-async function closeBrowser(
-	connection: CdpConnection,
-	transport: CdpTransport,
-	exited: Promise<void>,
-	graceful: GracefulClose
-): Promise<Result<void, DriverError>> {
-	if (transport.state()._tag !== 'Open') {
-		return Result.ok();
-	}
-	const budgetMs =
-		graceful._tag === 'Started'
-			? Math.max(0, Math.floor(BROWSER_GRACEFUL_CLOSE_MS - (performance.now() - graceful.at)))
-			: BROWSER_GRACEFUL_CLOSE_MS;
-	const reply =
-		budgetMs > 0
-			? connection.send({
-					route: BROWSER_ROUTE,
-					method: 'Browser.close',
-					params: {},
-					cancel: asSignal(AbortSignal.timeout(budgetMs))
-				})
-			: Promise.resolve(Result.ok());
-	// EDGE_CASE: Persistent cookies are flushed during the graceful exit, so wait for it before signalling.
-	const exit = await awaitBounded(exited, budgetMs);
-	if (exit._tag === 'Settled') {
-		return Result.ok();
-	}
-	const answered = await reply;
-	return answered.isErr() && answered.error._tag !== 'Aborted'
-		? answered
-		: Result.err(stoppedError(`Browser did not exit within ${budgetMs} ms of Browser.close.`));
-}
 
 interface AcquireFailure {
 	readonly error: AcquireError;
@@ -620,11 +590,66 @@ async function launchChildLease(
 		await drain.stop(exitStatus()._tag === 'Running' ? 0 : STDERR_CLOSE_MS);
 		return Result.ok();
 	});
-	stack.defer('kill browser process group', async () =>
-		(await killProcessGroup(target, { ops: killOps })).map(() => undefined)
-	);
 	const transport = createPipeTransport({ writePipe: input, readPipe: output });
 	const connection = createCdpConnection({ transport, cleanupReporter: STDERR_ONLY });
+	function planClose() {
+		if (config.profile._tag === 'Temporary') {
+			// PERF: The profile is deleted, so the browser gets no graceful exit, and the kill is confirmed at once.
+			const none = () => {};
+			return {
+				kill: { ops: killOps, graceMs: 0, pollIntervalMs: TEMP_KILL_POLL_MS },
+				verified: none,
+				started: none
+			};
+		}
+		let graceful: GracefulClose = { _tag: 'NotStarted' };
+		async function closeBrowser(): Promise<Result<void, DriverError>> {
+			if (transport.state()._tag !== 'Open' || exitStatus()._tag !== 'Running') {
+				return Result.ok();
+			}
+			const budgetMs =
+				graceful._tag === 'Started'
+					? Math.max(0, Math.floor(BROWSER_GRACEFUL_CLOSE_MS - (performance.now() - graceful.at)))
+					: BROWSER_GRACEFUL_CLOSE_MS;
+			let reply: 'Ok' | 'TimedOut' | 'Closed' | 'Skipped' = 'Skipped';
+			if (budgetMs > 0) {
+				const sent = connection.send({
+					route: BROWSER_ROUTE,
+					method: 'Browser.close',
+					params: {},
+					cancel: asSignal(AbortSignal.timeout(budgetMs))
+				});
+				// EDGE_CASE: Browser.close saves persistent cookies; a slower exit is left to the group kill that follows.
+				const exit = await awaitBounded(exited, budgetMs);
+				if (exit._tag === 'Settled') {
+					return Result.ok();
+				}
+				const answered = await sent;
+				if (answered.isOk()) {
+					reply = 'Ok';
+				} else if (answered.error._tag === 'CdpProtocolError') {
+					return answered;
+				} else {
+					reply = answered.error._tag === 'Aborted' ? 'TimedOut' : 'Closed';
+				}
+			}
+			params.journal.append('browser_graceful_exit_missed', { budgetMs, reply }, { _tag: 'Shared' });
+			return Result.ok();
+		}
+		return {
+			kill: { ops: killOps },
+			verified: () => stack.defer('close browser', closeBrowser),
+			started: () =>
+				stack.defer('start graceful close', () => {
+					graceful = { _tag: 'Started', at: performance.now() };
+					return Result.ok();
+				})
+		};
+	}
+	const closing = planClose();
+	stack.defer('kill browser process group', async () =>
+		(await killProcessGroup(target, closing.kill)).map(() => undefined)
+	);
 	stack.defer('close CDP pipe', () => connection.close('Browser session closed.'));
 	const lost = watchLoss(connection);
 
@@ -640,7 +665,6 @@ async function launchChildLease(
 	if (running.isErr()) {
 		return Result.err({ error: running.error, cleanup: attachmentOf(await stack.close()) });
 	}
-	let graceful: GracefulClose = { _tag: 'NotStarted' };
 	const { outcome, abandon } = await startDriver(
 		params,
 		connection,
@@ -648,13 +672,10 @@ async function launchChildLease(
 		initialAddress,
 		stack,
 		AbortSignal.any([signal, deadline.signal, gone.signal]),
-		() => stack.defer('close browser', () => closeBrowser(connection, transport, exited, graceful)),
+		closing.verified,
 		() => limit.removeEventListener('abort', expire)
 	);
-	stack.defer('start graceful close', () => {
-		graceful = { _tag: 'Started', at: performance.now() };
-		return Result.ok();
-	});
+	closing.started();
 	const ready = outcome.andThen((driver) => checkCancel(asSignal(signal), 'Acquire').map(() => driver));
 	if (ready.isOk()) {
 		drain.discard();

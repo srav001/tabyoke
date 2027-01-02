@@ -8,7 +8,7 @@ import { createCastBridge } from '../cdp/screencast.ts';
 import type { PromptAuthority } from '../cdp/tabs.ts';
 import type { CleanupStack } from '../core/cleanup.ts';
 import { SCREENSHOT_TIMEOUT_MS } from '../core/constants.ts';
-import type { UNSUPPORTED } from '../core/driver-support.ts';
+import { UNSUPPORTED } from '../core/driver-support.ts';
 import { io } from '../core/driver-support.ts';
 import type { DocumentDriver, DriverCapabilities } from '../core/driver.ts';
 import type { JsonValue } from '../core/format.ts';
@@ -69,6 +69,7 @@ export function documentDriver(
 			send('Accessibility.getFullAXTree', { frameId }).then((reply) => reply.andThen(decodeAxTree)),
 		cookies: () => io(() => page.context().cookies()),
 		hover: (point) => cursorIcon(evaluate, point),
+		concealment: input.concealment,
 		capture: (clip) =>
 			io(() => page.screenshot(clip._tag === 'Clip' ? { ...SCREENSHOT, clip: clip.rect } : SCREENSHOT))
 	};
@@ -86,7 +87,10 @@ export function documentDriver(
 
 	return {
 		...members,
+		agentOverlay: input.agentOverlay,
 		screencast: { _tag: 'Available', operations: createCastBridge(castPage(tab)) },
+		navigationStop:
+			tab.origin._tag === 'Owned' ? { _tag: 'Available', operations: { stop: tab.stopNavigation } } : UNSUPPORTED,
 		choosers: chooser._tag === 'Available' ? chooser.owner.feature(lease.leaseId, generation, ready) : chooser,
 		subscribePrompts: authority.subscribePrompts,
 		...mutations

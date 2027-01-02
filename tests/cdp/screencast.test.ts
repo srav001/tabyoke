@@ -422,55 +422,65 @@ async function launch() {
 	return { ...browser, connection, listeners };
 }
 
+async function createCastTarget(browser: Awaited<ReturnType<typeof launch>>, url: string) {
+	const { targetId = null } = await browser.call('Target.createTarget', { url });
+	async function attach(): Promise<string> {
+		const { sessionId } = await browser.call('Target.attachToTarget', { targetId, flatten: true });
+		return isString(sessionId) ? sessionId : unexpected();
+	}
+	const main = await attach();
+	const { framePublication } = fixtureDocument(1);
+	let received = 0;
+	let acks = 0;
+	const page: CastPage = {
+		async openSession() {
+			const session = connectionCastSession(browser.connection, await attach());
+			return Result.ok({
+				...session,
+				async send(method, params) {
+					const sent = await session.send(method, params);
+					acks += method === 'Page.screencastFrameAck' && sent.isOk() ? 1 : 0;
+					return sent;
+				},
+				subscribeFrames(listener) {
+					return session.subscribeFrames((frame) => {
+						received++;
+						listener(frame);
+					});
+				}
+			});
+		},
+		publication: () => ({ generation: SOURCE.generation, url, framePublication, framePublishedAt: 0 }),
+		async paint() {
+			await browser.call(
+				'Runtime.evaluate',
+				{ expression: 'new Promise((done) => requestAnimationFrame(() => done(0)))', awaitPromise: true },
+				{ _tag: 'Target', sessionId: main }
+			);
+			return Result.ok();
+		}
+	};
+	return {
+		targetId,
+		main,
+		page,
+		received: () => received,
+		acks: () => acks,
+		reset: () => {
+			[received, acks] = [0, 0];
+		}
+	};
+}
+
 const ANIMATED_PAGE = `data:text/html,<body><h1>0</h1><script>let n=0;(function draw(){document.querySelector('h1').textContent=++n;requestAnimationFrame(draw)})()</script>`;
 
 test('real Chromium delivers acked frames over the pipe and stops with no listeners left', async function () {
 	const browser = await launch();
 	try {
-		const { targetId = null } = await browser.call('Target.createTarget', { url: ANIMATED_PAGE });
-		async function attach(): Promise<string> {
-			const { sessionId } = await browser.call('Target.attachToTarget', { targetId, flatten: true });
-			return isString(sessionId) ? sessionId : unexpected();
-		}
-		const main = await attach();
-		let acks = 0;
-		let delivered = 0;
-		const page: CastPage = {
-			async openSession() {
-				const cast = await attach();
-				const session = connectionCastSession(browser.connection, cast);
-				return Result.ok({
-					...session,
-					send(method, params) {
-						acks += method === 'Page.screencastFrameAck' ? 1 : 0;
-						return session.send(method, params);
-					},
-					subscribeFrames(listener) {
-						return session.subscribeFrames((frame) => {
-							delivered++;
-							listener(frame);
-						});
-					}
-				});
-			},
-			publication: () => ({
-				generation: SOURCE.generation,
-				url: ANIMATED_PAGE,
-				framePublication: 0,
-				framePublishedAt: 0
-			}),
-			async paint() {
-				await browser.call(
-					'Runtime.evaluate',
-					{ expression: 'new Promise((done) => requestAnimationFrame(() => done(0)))', awaitPromise: true },
-					{ _tag: 'Target', sessionId: main }
-				);
-				return Result.ok();
-			}
-		};
+		const { targetId, page, received, acks, reset } = await createCastTarget(browser, ANIMATED_PAGE);
 
 		for (const pacing of ['Streamed', 'RecorderOnly'] as const) {
-			[acks, delivered] = [0, 0];
+			reset();
 			const frames: RawCastFrame[] = [];
 			const attempt = (await start(page, pacing, frames)).unwrap();
 			await vi.waitFor(() => expect(frames.length).toBeGreaterThanOrEqual(5), { timeout: 5_000 });
@@ -479,7 +489,7 @@ test('real Chromium delivers acked frames over the pipe and stops with no listen
 			const published = frames.length;
 			await new Promise((resolve) => setTimeout(resolve, 150));
 			expect(frames.length).toBe(published);
-			expect(acks).toBe(delivered);
+			expect(acks()).toBe(received());
 			expect(browser.listeners.size).toBe(0);
 			expect(frames[0]?.bytes.subarray(0, 3)).toEqual(Buffer.from([0xff, 0xd8, 0xff]));
 		}
@@ -496,28 +506,13 @@ test('real Chromium delivers acked frames over the pipe and stops with no listen
 
 const STATIC_PAGE = 'data:text/html,<body style="background:%23eee"><h1>Static</h1>';
 
-test('real Chromium publishes the single frame of a static page', async function () {
+test('real Chromium publishes each frame of a static page once, repeats included', async function () {
 	const browser = await launch();
 	try {
-		const { targetId = null } = await browser.call('Target.createTarget', { url: STATIC_PAGE });
-		const { framePublication } = fixtureDocument(1);
-		const page: CastPage = {
-			async openSession() {
-				const { sessionId } = await browser.call('Target.attachToTarget', { targetId, flatten: true });
-				return Result.ok(
-					connectionCastSession(browser.connection, isString(sessionId) ? sessionId : unexpected())
-				);
-			},
-			publication: () => ({
-				generation: SOURCE.generation,
-				url: STATIC_PAGE,
-				framePublication,
-				framePublishedAt: 0
-			}),
-			paint: ok
-		};
+		const { main, page, received, acks, reset } = await createCastTarget(browser, STATIC_PAGE);
 		for (const demand of ['recorder', 'viewer'] as const) {
 			const { cast, close } = controller(page);
+			reset();
 			const lease =
 				demand === 'recorder'
 					? cast.acquireRecorder()
@@ -527,9 +522,17 @@ test('real Chromium publishes the single frame of a static page', async function
 				published += selection._tag === 'Live' ? 1 : 0;
 			});
 			await lease.ready();
-			await vi.waitFor(() => expect(published).toBe(1), { timeout: 5_000 });
-			await new Promise((resolve) => setTimeout(resolve, 300));
-			expect([published, lease.latest()._tag]).toEqual([1, 'Live']);
+			await vi.waitFor(() => expect(acks()).toBeGreaterThan(0), { timeout: 5_000 });
+			// EDGE_CASE: Chromium can send an unchanged page again: rarely after its first paint, and for a screenshot.
+			await browser.call('Page.captureScreenshot', {}, { _tag: 'Target', sessionId: main });
+			await vi.waitFor(
+				() => {
+					expect(acks()).toBeGreaterThanOrEqual(2);
+					expect(acks()).toBe(received());
+				},
+				{ timeout: 5_000 }
+			);
+			expect([published, lease.latest()._tag]).toEqual([received(), 'Live']);
 			await lease.release();
 			expect((await close()).isOk()).toBe(true);
 		}

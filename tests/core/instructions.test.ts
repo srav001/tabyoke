@@ -10,18 +10,18 @@ import { MCP_INIT_INSTRUCTIONS } from '../../src/core/tool-schema.ts';
 import { base, contract, driverConfig, goldenPolicies } from '../fixtures/policy.ts';
 
 const GOLDENS = [
-	'8364168874708798020f8737837afd70db26342754ca0198c8904c5a7e283407',
-	'6895e66040400319c21eae1532c0a99bf747f3ff73ae275f15c9d5911f828997',
-	'51efd0f9aa08186832b3e7aa4795b764ac0466cf8e31096ba9fade3b370ec745',
-	'767ed36197e14722f402a635588740be44e7785b1ec80a08a0788792107e2ce1',
-	'4979e7b18b547af9752c5e20922acfa9070381ff42297d11bfcb335a6772d79b',
-	'c1b952c2c78e4f390951035770db3dd062170b64c7d04246befbea7322edb5e6',
-	'aeae771857b0d66dc7c323b13839deea45e5135b3a57f62954e38d5e3fdc0f90',
-	'9cda83561cde8f38cb9085fb54829dc05a2eefe33d820ece3b84262e38b11dee',
-	'55c5e4feb6ce90f1b7e5edf7b73b9ca590c00cbfbd008ac93a2f99033dd93a9c',
-	'c1b952c2c78e4f390951035770db3dd062170b64c7d04246befbea7322edb5e6',
-	'887243a78c3587b168676ad45ed19de333c6c34caffb291d3d7f4744e4088dab',
-	'9cda83561cde8f38cb9085fb54829dc05a2eefe33d820ece3b84262e38b11dee'
+	'32f6447dbf5b5dca896763bae30d53c80bd55f57a70ed0039f1afd2a80e7770e',
+	'cf9256ca56d5d034a62b92eadb55494f1cf2b43294ceacbf7e3cc34413274ef4',
+	'ad6223d80f180adb026aeadb5b94843ad143b7342aa8ab91388132ee51937416',
+	'8158a3ba2c67446161df0b3062365c9e2adb5504ca98ac0e8f9eeff6492c6684',
+	'5392b6a8a381798c1b6dab7966903e9f1154eae1a126cd93c991894d0643f564',
+	'd1ba9dea5c58284f5401db178800710eeca7c6a0d7be4fe2e80e3d26e125cef1',
+	'dd3b15d8188e0061ec9f7e06f61595cd827fb537b8fcb370c37c13b167e49b72',
+	'4ac38e69f037383e5aa970333481e92a0298897631ee7d5ce8c80f9b393eb27a',
+	'ce8660c85d370afadeb2e89a1945f242453403e35105108155fab02e8bc2f584',
+	'd1ba9dea5c58284f5401db178800710eeca7c6a0d7be4fe2e80e3d26e125cef1',
+	'421989e4d9d47cc3aa2e869c0cd940b60e229a12af5a511919a9648991fc983b',
+	'4ac38e69f037383e5aa970333481e92a0298897631ee7d5ce8c80f9b393eb27a'
 ];
 
 test('instructions-golden', () => {
@@ -70,9 +70,9 @@ test('instructions-promote-batches-and-scripts', () => {
 			"for (const item of items) await browser.click({ role: 'button', name: 'Add to cart', row: item }); return { added: items };`"
 		);
 		expect(text).toContain('`refs` is `[{ ref, role, name }]` for the visible screen; pass `.ref`, not the entry.');
-		expect(text).toContain('Act (each settles before returning; skip routine `browser.wait`)');
+		expect(text).toContain('Act (each settles before returning): ');
 		expect(text).not.toContain('setTimeout');
-		expect(text).not.toContain('browser.wait(ms)');
+		expect(text).toContain('`browser.wait(ms)` only paces polling.');
 	}
 	const actOnly = buildBrowserInstructions(withheld);
 	expect(actOnly).toContain(
@@ -162,4 +162,41 @@ test('instructions-read-only-script-names-no-act-tool', () => {
 		expect(instructions).not.toContain(phrase);
 	}
 	expect(acquire).toHaveBeenCalledTimes(0);
+});
+
+test('wait guidance teaches conditions and only appears where wait is allowed', () => {
+	const acquire = vi.fn(async () => Result.err(stoppedError('Unexpected acquire')));
+	function instructions(
+		steps: ReadonlyArray<'ActWait' | 'ActClick'>,
+		bridge: ReadonlyArray<'wait' | 'click' | 'read'>
+	) {
+		const reads = new Set(bridge.includes('read') ? (['ReadText'] as const) : []);
+		const operations = { steps: new Set(steps), reads, bridge: new Set(bridge) };
+		return buildBrowserInstructions(
+			normalizePolicy({ ...base, configInput: driverConfig(operations, acquire) }).unwrap()
+		);
+	}
+	const act = '{ "action": "wait", "gone": "Loading..." }';
+	const script = "Wait only while the page still shows a loader: `browser.wait({ gone: 'Loading...' })`";
+	const actExamples =
+		'    - Bad: `[{ "action": "click", "ref": "r1e5" }, { "action": "wait", "milliseconds": 500 }]`';
+	const scriptExamples = '    - Good: `await browser.click(ref); return (await browser.read()).text;`';
+	const settled = 'Actions settle before returning: never `browser.wait` after one';
+	const waitOnly = instructions(['ActWait'], ['wait']);
+	expect(waitOnly).toContain('Never add a `wait` step to pace, check or "be safe".');
+	expect(waitOnly).toContain(act);
+	expect(waitOnly).toContain('`milliseconds` only paces polling.');
+	expect(waitOnly).toContain(`\n  - ${script}`);
+	expect(waitOnly).toContain('a miss throws after 10 s');
+	for (const phrase of [actExamples, scriptExamples, settled, 'browser.click', 'browser.read']) {
+		expect(waitOnly).not.toContain(phrase);
+	}
+	const full = instructions(['ActWait', 'ActClick'], ['wait', 'click', 'read']);
+	for (const phrase of [actExamples, scriptExamples, `${settled} to pace, check or "be safe". ${script}`]) {
+		expect(full).toContain(phrase);
+	}
+	const withheld = instructions(['ActClick'], ['click']);
+	for (const phrase of [act, script, actExamples, scriptExamples, '`wait`', 'browser.wait']) {
+		expect(withheld).not.toContain(phrase);
+	}
 });

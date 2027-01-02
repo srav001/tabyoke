@@ -64,7 +64,8 @@ import {
 	extractCleanupFailure,
 	finishFailure,
 	finishOperation,
-	refusedError
+	refusedError,
+	STOPPED_LOAD_NOTICE
 } from './errors.ts';
 import type { BrowserText, JsonRecord, TextProjector } from './format.ts';
 import { coordinatesFor, joinBrowserText, projectBrowserText, redactBoundedText, toBase64 } from './format.ts';
@@ -180,7 +181,7 @@ export interface ClipboardReadBundle {
 }
 
 type ActionOutcome =
-	| { readonly _tag: 'Completed'; readonly reply: BrowserText }
+	| { readonly _tag: 'Completed'; readonly reply: BrowserText; readonly settle: 'Done' | 'Owed' }
 	| StepReport
 	| { readonly _tag: 'Terminal'; readonly error: CommandCause };
 
@@ -428,7 +429,6 @@ const NAVIGATION_POLICY_STEPS = new Set<ActStep['_tag']>([
 	'ActBack',
 	'ActForward',
 	'ActReload',
-	'ActWait',
 	'ActViewport',
 	'ActMedia',
 	'ActClipboardAccess',
@@ -440,7 +440,12 @@ const DIAGNOSTIC_EMPTY = {
 	network: 'No failed requests or HTTP error responses were captured since the previous read.'
 };
 const CURRENT_SCREEN = { output: 'Current browser screenshot.', factInserts: [] };
-const COMPLETED = { _tag: 'Completed', reply: { output: 'Browser-use action completed.', factInserts: [] } } as const;
+const COMPLETED = completedWith('Browser-use action completed.');
+const UNSETTLED = completedWith('Browser-use action completed.', 'Owed');
+
+function completedWith(output: string, settle: 'Done' | 'Owed' = 'Done') {
+	return { _tag: 'Completed', reply: browserText(output), settle } as const;
+}
 const NEXT_PROMPT = 'Another user prompt opened.';
 const NONE = { _tag: 'None' } as const;
 const SINGLE = { _tag: 'Single' } as const;
@@ -639,7 +644,8 @@ export function createCommandExecutor(deps: {
 		if (active.isErr()) {
 			return active;
 		}
-		return NAVIGATION_POLICY_STEPS.has(command._tag)
+		return NAVIGATION_POLICY_STEPS.has(command._tag) ||
+			(command._tag === 'ActWait' && command.until._tag === 'Time')
 			? Result.ok(NAVIGATION_SETTLE_POLICY)
 			: await page.actionPolicy(cancel);
 	}
@@ -679,15 +685,13 @@ export function createCommandExecutor(deps: {
 		settle: StepSettle,
 		job: JobRuntime,
 		cancel: WaitCancel
-	): Promise<Result<ActionOutcome, BrowserError>> {
+	): Promise<Result<Extract<ActionOutcome, { readonly _tag: 'Completed' }>, BrowserError>> {
 		const charged = job.chargeAction();
 		if (charged.isErr()) {
 			return charged;
 		}
 		journal.append(event, { actionCount: charged.value, ...details }, job.job.attribution);
-		return (await settleStep(settle, job, cancel)).map(function completed() {
-			return COMPLETED;
-		});
+		return (await settleStep(settle, job, cancel)).map(() => (settle._tag === 'None' ? UNSETTLED : COMPLETED));
 	}
 
 	function writeDispatch({ job, cancel }: Operation, event: 'Write' | 'Filling' = 'Write') {
@@ -1328,10 +1332,38 @@ export function createCommandExecutor(deps: {
 						context,
 						operation
 					);
-				case 'ActWait':
+				case 'ActWait': {
+					const { until } = command;
 					yield* writeDispatch(operation);
-					yield* Result.await(page.waitForChange(command.milliseconds, cancel, job.job.attribution));
-					return await record('wait', { milliseconds: command.milliseconds }, NONE);
+					if (until._tag === 'Time') {
+						const { milliseconds } = until;
+						const started = performance.now();
+						yield* Result.await(page.waitForChange(milliseconds, cancel, job.job.attribution));
+						const elapsed = Math.round(performance.now() - started);
+						return (await record('wait', { until: until._tag, milliseconds }, NONE)).map(({ settle }) =>
+							completedWith(
+								`Waited ${elapsed} ms. Actions auto-settle; timed waits only pace polling. If still loading, use "gone" or "text".`,
+								settle
+							)
+						);
+					}
+					const waited = yield* Result.await(page.waitForText(until, cancel));
+					if (waited._tag === 'Dialog') {
+						return (await record('wait', { until: until._tag }, NONE)).map(({ settle }) =>
+							completedWith('A dialog opened; stopped waiting.', settle)
+						);
+					}
+					const { waitedMs } = waited;
+					// PERF: A condition that already held changed nothing since the previous step settled.
+					return (
+						await record('wait', { until: until._tag, waitedMs }, waited._tag === 'Already' ? NONE : local)
+					).map(({ settle }) =>
+						completedWith(
+							`Text ${until._tag === 'Shown' ? 'showed' : 'was gone'} after ${(waitedMs / 1_000).toFixed(1)} s.`,
+							settle
+						)
+					);
+				}
 				case 'ActScrollEdge':
 					return await runScrollEdge(command.edge, context, operation);
 				case 'ActClick':
@@ -1718,7 +1750,9 @@ export function createCommandExecutor(deps: {
 					const found = yield* Result.await(runFind(command.query, command.scroll, job, cancel));
 					const sample = yield* Result.await(captureObserve(job, 'None', NONE, delivery, cancel));
 					const query = JSON.stringify(textProjector.project(command.query));
-					const suffix = found.truncated ? ' (partial scan: page exceeded element limit)' : '';
+					const suffix = found.truncated
+						? ' (partial scan: page still loading or over the element limit)'
+						: '';
 					let output =
 						found.count === 0
 							? 'No matches for ' + query + suffix + '.'
@@ -1884,29 +1918,38 @@ export function createCommandExecutor(deps: {
 		});
 	}
 
-	function showAction(
-		reply: Extract<CommandReply, { readonly _tag: 'Reply' | 'Report' }>,
-		screenshot: ScreenshotMode,
+	type ActReply = Extract<CommandReply, { readonly _tag: 'Reply' | 'Report' }>;
+
+	async function runAct(
+		{ steps, screenshot }: ActCommand,
 		job: JobRuntime,
 		cancel: WaitCancel
 	): Promise<Result<PresentedCommandReply, BrowserError>> {
+		const loadsBefore = page.stoppedLoads();
+		const done = await (steps.length === 1 ? runSolo(steps[0], job, cancel) : runBatch(steps, job, cancel));
+		if (done.isErr()) {
+			return done;
+		}
+		const shown =
+			page.stoppedLoads() === loadsBefore
+				? done.value
+				: { ...done.value, reply: joinBrowserText([done.value.reply], '\n', STOPPED_LOAD_NOTICE) };
 		return canCapture(job)
 			? captureFinal(
 					job,
 					screenshot,
-					reply.reply,
-					reply._tag === 'Report' ? { _tag: 'Fallback', value: reply } : NONE,
+					shown.reply,
+					shown._tag === 'Report' ? { _tag: 'Fallback', value: shown } : NONE,
 					cancel
 				)
-			: Promise.resolve(Result.ok(reply));
+			: Result.ok(shown);
 	}
 
 	function runSolo(
 		step: ActCommand['steps'][0],
-		screenshot: ScreenshotMode,
 		job: JobRuntime,
 		cancel: WaitCancel
-	): Promise<Result<PresentedCommandReply, BrowserError>> {
+	): Promise<Result<ActReply, BrowserError>> {
 		return Result.gen(async function* () {
 			const { command } = step;
 			if (command._tag === 'InvalidArguments') {
@@ -1929,19 +1972,19 @@ export function createCommandExecutor(deps: {
 				case 'NextPrompt':
 					return Result.ok(plainReply(browserText(NEXT_PROMPT)));
 				case 'Report':
-					return await showAction(reportReply(outcome.reply), screenshot, job, cancel);
+					return Result.ok(reportReply(outcome.reply));
 				case 'Completed':
 					job.writeGate.completeStep();
-					return await showAction(plainReply(outcome.reply), screenshot, job, cancel);
+					return Result.ok(plainReply(outcome.reply));
 			}
 		});
 	}
 
 	function runBatch(
-		{ steps, screenshot }: ActCommand,
+		steps: ActCommand['steps'],
 		job: JobRuntime,
 		cancel: WaitCancel
-	): Promise<Result<PresentedCommandReply, BrowserError>> {
+	): Promise<Result<ActReply, BrowserError>> {
 		return Result.gen(async function* () {
 			yield* job.dispatch({ _tag: 'BeginBatch', total: steps.length });
 			let partial = '';
@@ -1949,7 +1992,7 @@ export function createCommandExecutor(deps: {
 				const lines = yield* batchHistory(job);
 				const index = lines.length;
 				function finish(tail = '', output = lines) {
-					return showAction(reportReply(joinBrowserText(output, '\n', tail)), screenshot, job, cancel);
+					return Result.ok(reportReply(joinBrowserText(output, '\n', tail)));
 				}
 
 				const progress = job.progress();
@@ -1957,7 +2000,7 @@ export function createCommandExecutor(deps: {
 					return Result.err(refusedError(STALE_MESSAGE));
 				}
 				if (progress === 'held' || job.prompted() === 'Prompted' || index === steps.length) {
-					return await finish();
+					return finish();
 				}
 				// SAFETY: One line per completed step, and the loop stops at steps.length.
 				const { command, label, raw } = steps[index] as ActCommand['steps'][number];
@@ -1965,7 +2008,7 @@ export function createCommandExecutor(deps: {
 				if (role !== 'Dialog' && policy.accounting._tag === 'Scoped') {
 					const counters = yield* job.counters();
 					if (counters.steps >= policy.accounting.maxSteps) {
-						return await finish(
+						return finish(
 							'Not executed at index ' + index + ': ' + JSON.stringify(raw) + '. ' + NO_MORE_STEPS
 						);
 					}
@@ -2097,7 +2140,7 @@ export function createCommandExecutor(deps: {
 						return Result.err(refusedError(STALE_MESSAGE));
 					}
 					if (status === 'held') {
-						return await finish('', yield* batchHistory(job));
+						return finish('', yield* batchHistory(job));
 					}
 					const report = joinBrowserText(
 						[
@@ -2108,10 +2151,10 @@ export function createCommandExecutor(deps: {
 						'\n',
 						'Stopped at index ' + index + '; the later actions did not run.'
 					);
-					return await showAction(reportReply(report), screenshot, job, cancel);
+					return Result.ok(reportReply(report));
 				}
 				if (outcome._tag === 'NextPrompt') {
-					return await finish(NEXT_PROMPT);
+					return finish(NEXT_PROMPT);
 				}
 				if (answered > 0 && canCapture(job)) {
 					yield* Result.await(
@@ -2174,9 +2217,7 @@ export function createCommandExecutor(deps: {
 						: await script.runner.runScript({ command, job, shared });
 				}
 				case 'Act':
-					return command.steps.length === 1
-						? await runSolo(command.steps[0], command.screenshot, job, cancel)
-						: await runBatch(command, job, cancel);
+					return await runAct(command, job, cancel);
 				default:
 					yield* job.reserve('steps');
 					return await runRead(command, kind, job, cancel);

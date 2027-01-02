@@ -25,7 +25,7 @@ import { createCleanupStack } from '../core/cleanup.ts';
 import { feed, io, listen, taskGroup } from '../core/driver-support.ts';
 import type { DriverAcquireContext, DriverDiagnostic } from '../core/driver.ts';
 import type { CleanupFailedError, CleanupStepFailure, DriverError } from '../core/errors.ts';
-import { cleanupOf, pageChangedError } from '../core/errors.ts';
+import { cleanupOf, isDocumentReplaced, pageChangedError } from '../core/errors.ts';
 import { presence } from '../core/guards.ts';
 import type { Presence } from '../core/guards.ts';
 import type { DocumentId } from '../core/session-machine.ts';
@@ -644,7 +644,7 @@ export async function prepareTab(
 				io(() => page.mainFrame().evaluate(source)),
 				Promise.all(children.map((frame) => io(() => frame.evaluate(source))))
 			]);
-			if (main.isErr() && !main.error.message.includes('Execution context was destroyed')) {
+			if (main.isErr() && !isDocumentReplaced(main.error)) {
 				return current().andThen(() => Result.err(main.error));
 			}
 			routeChildren('Start');

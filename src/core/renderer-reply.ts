@@ -138,7 +138,6 @@ const RENDERER_VERDICT = {
 	scrollToText: isBoolean,
 	passwordVisible: isBoolean,
 	viteProblem: isString,
-	agentPointer: isFiniteNumber,
 	resolveRef: (raw) =>
 		decodePosition(raw).isOk() &&
 		isRecord(raw) &&

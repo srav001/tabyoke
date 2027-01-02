@@ -411,6 +411,31 @@ describe.each(['cdp', 'playwright'] as const)('a navigation with no response on 
 		15_000
 	);
 
+	test('says in an act and a script reply that a load with no response was stopped', async () => {
+		const opened = await open(driver, { scripting: 'Enabled' });
+		const notice = 'A page load got no response in 30 s and was stopped.';
+		shortenTimers((ms) => ms === NAVIGATION_RESPONSE_TIMEOUT_MS, DEADLINE_MS);
+		for (const way of ['act', 'script'] as const) {
+			const { step } = await prepare(opened, 'link');
+			const reply =
+				way === 'act'
+					? await opened.act(step)
+					: await opened.session.script(
+							{ code: `await browser.click({ role: 'link', name: 'link' });` },
+							{ sessionId: opened.turn.session, callId: 'stalled' }
+						);
+			const { output } = reply.unwrap();
+			expect(output.split(notice)).toHaveLength(2);
+			if (way === 'act') {
+				expect(output).toContain(`\n${notice}\nPage state:`);
+			} else {
+				expect(output).toContain(`\nNote: ${notice}`);
+			}
+		}
+		const answered = await opened.act({ action: 'click', x: 700, y: 500 });
+		expect(answered.unwrap().output).not.toContain(notice);
+	}, 15_000);
+
 	test.each(TRAVELS)(
 		'%s with no response fails as in the reference harness at the response limit; only a later call stops the load',
 		async (operation) => {
@@ -423,7 +448,9 @@ describe.each(['cdp', 'playwright'] as const)('a navigation with no response on 
 			expect(causeOf(ended)).toBe(timedOut(operation, origin + there));
 			await new Promise((resolve) => setTimeout(resolve, 500));
 			expect(dropped.has(there)).toBe(false);
-			expect(await opened.read()).toContain(`marker ${stays} end`);
+			const read = await opened.read();
+			expect(read).toContain(`marker ${stays} end`);
+			expect(read).not.toContain('got no response');
 			await expect.poll(() => dropped.has(there)).toBe(true);
 			console.log(
 				`${driver} ${operation}: reference harness timeout after ${ms.toFixed(0)} ms, load kept until the next read`
@@ -879,6 +906,42 @@ test("cancelling a tab list leaves a borrowed page's pending navigation and its 
 	expect(again.isOk()).toBe(true);
 	expect(page.isClosed()).toBe(false);
 }, 20_000);
+
+test("neither stops nor reports a borrowed page's load that is past the response limit", async () => {
+	const context = await browser.newContext();
+	onTestFinished(() => context.close());
+	let stops = 0;
+	inspectSessions(context, (cdp) => {
+		const send = cdp.send.bind(cdp);
+		cdp.send = async (method, params) => {
+			stops += method === 'Page.stopLoading' ? 1 : 0;
+			return send(method, params);
+		};
+	});
+	const page = await context.newPage();
+	await page.goto(`${origin}/borrowed`);
+	const there = `/theirs${++cases}`;
+	delayed.set(there, 2 * DEADLINE_MS);
+	const session = (
+		await createSession({ source: playwrightDriverSource({ target: { _tag: 'Page', page } }) })
+	).unwrap();
+	onTestFinished(async () => {
+		await session.close();
+	});
+	const requested = new Promise<void>((resolve) => reached.set(there, resolve));
+	const navigating = page.goto(origin + there).then(
+		() => 'committed',
+		(error: Error) => error.message
+	);
+	await requested;
+	shortenTimers((ms) => ms === NAVIGATION_RESPONSE_TIMEOUT_MS, DEADLINE_MS);
+	const from = performance.now();
+	const listed = await session.dispatch('browser_read', { mode: 'tabs' }, { sessionId: 'agent' });
+	expect(await navigating).toBe('committed');
+	expect(listed.unwrap().output).not.toContain('got no response');
+	expect(stops).toBe(0);
+	console.log(`borrowed load past the response limit: tabs after ${(performance.now() - from).toFixed(0)} ms`);
+}, 15_000);
 
 test('a retarget never trades a borrowed page for a tab of its own', async () => {
 	const context = await browser.newContext();

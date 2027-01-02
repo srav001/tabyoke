@@ -29,7 +29,7 @@ import type {
 	Send
 } from '../../src/cdp/input.ts';
 import { writeUnitMetadata } from '../../src/core/commands.ts';
-import type { CursorPacing, ViewPolicy } from '../../src/core/config.ts';
+import type { AgentOverlayPolicy, CursorPacing, ViewPolicy } from '../../src/core/config.ts';
 import type {
 	AuthorizedUploadFiles,
 	DispatchPermit,
@@ -38,7 +38,7 @@ import type {
 	WriteGate,
 	WriteTarget
 } from '../../src/core/driver.ts';
-import { refusedError } from '../../src/core/errors.ts';
+import { driverFailure, refusedError } from '../../src/core/errors.ts';
 import type { DriverError } from '../../src/core/errors.ts';
 import type { JsonRecord, JsonValue } from '../../src/core/format.ts';
 import { isFiniteNumber, isRecord, isString } from '../../src/core/guards.ts';
@@ -63,6 +63,7 @@ beforeAll(async () => {
 
 afterAll(() => chromium.close());
 
+const NO_OVERLAY: AgentOverlayPolicy = { pointer: 'Off', edge: 'Off' };
 function documentId(value: number) {
 	return fixtureDocument(value).generation;
 }
@@ -70,7 +71,7 @@ function documentId(value: number) {
 function sendOn(route: TargetRoute): Send {
 	return async (method, params) =>
 		(await connection.send({ route, method, params, cancel: NONE })).mapError((error) =>
-			error._tag === 'CdpProtocolError' ? refusedError(error.message) : error
+			error._tag === 'CdpProtocolError' ? driverFailure(error) : error
 		);
 }
 
@@ -166,7 +167,7 @@ async function openPage(body: string) {
 			});
 		}
 	};
-	const owner = inputOwner(page, 'None', () => {});
+	const owner = inputOwner(page, 'None', NO_OVERLAY, () => {});
 	return {
 		route,
 		send,
@@ -225,7 +226,12 @@ function keyboard(page: TestPage, action: 'Press' | 'Type', value: string) {
 }
 
 describe('owner state (no browser)', () => {
-	function fakeOwner(send: Send, pacing: CursorPacing = 'None', cursor: (step: CursorStep) => void = () => {}) {
+	function fakeOwner(
+		send: Send,
+		pacing: CursorPacing = 'None',
+		cursor: (step: CursorStep) => void = () => {},
+		overlay: AgentOverlayPolicy = NO_OVERLAY
+	) {
 		return inputOwner(
 			{
 				send,
@@ -235,6 +241,7 @@ describe('owner state (no browser)', () => {
 				drag: { _tag: 'Protocol' }
 			},
 			pacing,
+			overlay,
 			cursor
 		);
 	}
@@ -268,6 +275,172 @@ describe('owner state (no browser)', () => {
 		const glides = steps.map(({ glideMs }) => glideMs);
 		expect(glides.map((ms) => (ms >= 120 && ms <= 220 ? 'glide' : ms))).toEqual(['glide', 'glide', 0]);
 		console.log(`cursor steps (Demo): glideMs ${glides.join(', ')}`);
+	});
+
+	function recording(
+		pacing: CursorPacing,
+		overlay: AgentOverlayPolicy,
+		arrive: () => Promise<void> = async () => {},
+		sending: (params: JsonRecord) => void = () => {}
+	) {
+		const sent: string[] = [];
+		const shown: JsonRecord[] = [];
+		const owner = fakeOwner(
+			async (method, params) => {
+				if (method !== 'Runtime.evaluate') {
+					sent.push(text(params['type']));
+					sending(params);
+					return Result.ok({});
+				}
+				const expression = text(params['expression']);
+				const request = record(JSON.parse(expression.slice(expression.lastIndexOf(')({') + 2, -1)));
+				sent.push(text(request['_tag']));
+				shown.push(request);
+				await arrive();
+				return Result.ok({ result: { type: 'boolean', value: true } });
+			},
+			pacing,
+			() => {},
+			overlay
+		);
+		return { owner, sent, shown };
+	}
+
+	async function clickAt(owner: ReturnType<typeof fakeOwner>, x: number, y: number) {
+		const operation = owner.operation(1);
+		const action: DirectPointerAction = {
+			_tag: 'Click',
+			target: { x, y },
+			button: 'left',
+			count: 1,
+			modifiers: 0
+		};
+		(await operation.pointer(action, permit())).unwrap();
+		(await operation.release()).unwrap();
+	}
+
+	function boxAt(x: number, y: number) {
+		const call = vi.fn(async () => Result.ok<JsonValue>({ x, y }));
+		return { call, setFiles: async () => Result.ok(), release: async () => Result.ok() };
+	}
+
+	it.each(['None', 'Demo'] as const)(
+		'sends nothing for the overlay with pointer and edge Off under %s pacing',
+		async (pacing) => {
+			const { owner, sent } = recording(pacing, NO_OVERLAY);
+			await clickAt(owner, 120, 90);
+			const target = boxAt(1, 1);
+			expect((await owner.reachElement(target, SIGNAL)).isOk()).toBe(true);
+			expect(target.call).not.toHaveBeenCalled();
+			expect([owner.agentOverlay._tag, owner.concealment._tag]).toEqual(['Unsupported', 'Unsupported']);
+			expect(sent).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+		}
+	);
+
+	it('waits for the drawn pointer to arrive before it acts, and adds no other pause', async () => {
+		const arrival = Promise.withResolvers<void>();
+		const { owner, sent, shown } = recording('Demo', { pointer: 'Animated', edge: 'Off' }, () => arrival.promise);
+		const clicked = clickAt(owner, 120, 90);
+		await sleep(30);
+		expect(sent).toEqual(['Show']);
+		const released = performance.now();
+		arrival.resolve();
+		await clicked;
+		const afterArrival = performance.now() - released;
+		expect(sent).toEqual(['Show', 'mouseMoved', 'mousePressed', 'mouseReleased']);
+		expect(afterArrival).toBeLessThan(100);
+		expect(shown[0]).toMatchObject({ from: { x: 400, y: 300 }, to: { x: 120, y: 90 }, click: 'Click' });
+		expect(Number(shown[0]?.['glideMs'])).toBeGreaterThanOrEqual(120);
+		console.log(`animated click: one evaluate, dispatched ${afterArrival.toFixed(1)} ms after the arrival`);
+	});
+
+	it('bounds the wait for a pointer that never arrives', async () => {
+		const { owner, sent } = recording('None', { pointer: 'Animated', edge: 'Off' }, () => new Promise(() => {}));
+		const started = performance.now();
+		await clickAt(owner, 120, 90);
+		const waited = performance.now() - started;
+		expect(sent).toEqual(['Show', 'mouseMoved', 'mousePressed', 'mouseReleased']);
+		expect(waited).toBeGreaterThanOrEqual(200);
+		expect(waited).toBeLessThan(600);
+	});
+
+	it.each([
+		['Demo', 110, Infinity],
+		['None', 0, 150]
+	] as const)('waits out only the %s pacing when the page cannot draw the pointer', async (pacing, least, most) => {
+		const failing = fakeOwner(
+			async (method) =>
+				method === 'Runtime.evaluate' ? Result.err(refusedError('The page is gone.')) : Result.ok({}),
+			pacing,
+			() => {},
+			{ pointer: 'Animated', edge: 'Off' }
+		);
+		const started = performance.now();
+		await clickAt(failing, 120, 90);
+		const waited = performance.now() - started;
+		expect(waited).toBeGreaterThanOrEqual(least);
+		expect(waited).toBeLessThan(most);
+	});
+
+	it('sends the page nothing of a wider policy but the two overlay settings', async () => {
+		const policy = { pointer: 'Animated', edge: 'Thin', uploadRoots: ['/private/uploads'] } as const;
+		const { owner, shown } = recording('None', policy);
+		await clickAt(owner, 120, 90);
+		expect(shown.map((request) => Object.keys(request).sort())).toEqual([
+			['_tag', 'click', 'cover', 'edge', 'from', 'glideMs', 'pointer', 'to']
+		]);
+	});
+
+	it('draws nothing for a drag move that lands after the write is stopped', async () => {
+		const stop = new AbortController();
+		const { owner, shown } = recording('None', { pointer: 'Animated', edge: 'Off' }, undefined, (params) => {
+			if (params['x'] === 2) {
+				stop.abort();
+			}
+		});
+		const moves = [{ x: 2, y: 2 }];
+		await owner.operation(1).drag({ x: 1, y: 1 }, moves, permit(targetAt(1), stop.signal));
+		expect(shown.map((request) => request['to'])).toEqual([{ x: 1, y: 1 }]);
+	});
+
+	it('draws a write target once, from where the pointer was last drawn, and nothing once stopped', async () => {
+		const { owner, shown } = recording('None', { pointer: 'Animated', edge: 'Off' });
+		expect((await owner.reachElement(boxAt(700, 40), SIGNAL)).isOk()).toBe(true);
+		await clickAt(owner, 120, 90);
+		expect(shown.map(({ from, to, click }) => [from, to, click])).toEqual([
+			[{ x: 400, y: 300 }, { x: 700, y: 40 }, 'Move'],
+			[{ x: 700, y: 40 }, { x: 120, y: 90 }, 'Click']
+		]);
+		const stopped = boxAt(1, 1);
+		expect((await owner.reachElement(stopped, AbortSignal.abort())).isErr()).toBe(true);
+		await owner.present({ x: 5, y: 5 }, 'Click', AbortSignal.abort());
+		expect(stopped.call).not.toHaveBeenCalled();
+		expect(shown).toHaveLength(2);
+	});
+
+	it('draws the edge without a pointer only for the controller', async () => {
+		const { owner, sent } = recording('Demo', { pointer: 'Off', edge: 'Bold' });
+		await clickAt(owner, 120, 90);
+		expect(sent).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+		sent.length = 0;
+		expect.assert(owner.agentOverlay._tag === 'Available');
+		(await owner.agentOverlay.operations.show('Shown')).unwrap();
+		(await owner.agentOverlay.operations.show('Hidden')).unwrap();
+		expect(sent).toEqual(['Show', 'Remove']);
+	});
+
+	it('sends one Conceal for overlapping captures and draws hidden until the last one ends', async () => {
+		const { owner, sent, shown } = recording('None', { pointer: 'Off', edge: 'Thin' });
+		expect.assert(owner.concealment._tag === 'Available' && owner.agentOverlay._tag === 'Available');
+		const first = owner.concealment.operations.conceal();
+		const second = owner.concealment.operations.conceal();
+		(await owner.agentOverlay.operations.show('Shown')).unwrap();
+		first.reveal();
+		expect(sent).toEqual(['Conceal', 'Show']);
+		second.reveal();
+		(await owner.agentOverlay.operations.show('Shown')).unwrap();
+		expect(sent).toEqual(['Conceal', 'Show', 'Reveal', 'Show']);
+		expect(shown.map((request) => request['cover'])).toEqual([undefined, 'Concealed', undefined, 'Visible']);
 	});
 
 	it('publishes no glide under None pacing', async () => {
@@ -321,6 +494,7 @@ describe('owner state (no browser)', () => {
 				drag: { _tag: 'Protocol' }
 			},
 			'None',
+			NO_OVERLAY,
 			() => {}
 		);
 		const operations = [owner.operation(1), owner.operation(1), owner.operation(1)] as const;

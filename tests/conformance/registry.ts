@@ -153,6 +153,8 @@ type ReadInput =
 	| { readonly mode: 'diagnostics'; readonly source: 'all' | 'browser' | 'network' };
 const noResolvers = Object.freeze([]);
 const actionDone = 'Browser-use action completed.';
+const waitDone =
+	/^(Waited \d+ ms\. Actions auto-settle; timed waits only pace polling\. If still loading, use "gone" or "text"\.|Text (showed|was gone) after \d+\.\d s\.|A dialog opened; stopped waiting\.)$/;
 
 const completions = Object.freeze({
 	act: Object.freeze({ _tag: 'Actions' }),
@@ -223,11 +225,13 @@ function checkCommand({ expectation, observed, rawInput, journal }: CallCapture)
 		case 'Actions': {
 			const steps = actionSteps(rawInput);
 			for (const [i, { action }] of steps.entries()) {
-				assert.equal(
-					lines[i],
-					steps.length === 1 ? actionDone : `[${i}] ${action}: ${actionDone}`,
-					'Action did not complete requested step ' + i
-				);
+				const prefix = steps.length === 1 ? '' : `[${i}] ${action}: `;
+				const line = lines[i] ?? '';
+				const ok =
+					action === 'wait'
+						? line.startsWith(prefix) && waitDone.test(line.slice(prefix.length))
+						: line === prefix + actionDone;
+				assert(ok, `Action did not complete requested step ${i}: ${line}`);
 			}
 			return;
 		}
